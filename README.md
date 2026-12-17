@@ -16,6 +16,13 @@ There are no accounts, no telemetry and no cloud. Your code stays on your machin
 - Text sizes now match across Windows, macOS and Linux
 - Baochip-1x based Dabao has Replaced the RP2350 as the Recommended Board
 
+
+Tested and Recommended Boards:
+ - Baochip Dabao
+ - ESP32-C3
+ - Raspberry Pi PICO 2
+ - RP2040 (Legacy)
+
 ## Baochip and the Dabao
 
 RV Circuit Studio is the IDE for CircuitPython on the Dabao, the board built around the Baochip-1x. The Dabao does not behave like other CircuitPython boards, and the IDE is built around the difference.
