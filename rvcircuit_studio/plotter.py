@@ -23,7 +23,20 @@ from .common import (
     QCheckBox, QSpinBox, QComboBox, QFrame, Qt, Signal, QTimer,
     CS_BG_DEEP, CS_SURFACE, CS_ACCENT, CS_ACCENT_SOFT,
     CS_TEXT, CS_TEXT_MUTED, CS_PRIMARY, CS_SUCCESS, CS_WARNING, CS_DANGER,
+    ui_pt, set_ui_points, QFont, _MAC,
 )
+
+
+def _mac_plot_text(*items):
+    """Match the pyqtgraph text size on the Mac to other systems."""
+    if not _MAC:
+        return
+
+    font = QFont()
+    set_ui_points(font, 9)
+    for item in items:
+        item.setFont(font)
+
 
 try:
     import pyqtgraph as pg
@@ -35,44 +48,33 @@ except ImportError:
     HAS_PYQTGRAPH = False
 
 _TRACE_COLOURS = [
-    "#58A6FF",   # blue   (accent)
-    "#3FB950",   # green  (success)
-    "#F0883E",   # orange
-    "#BC8CFF",   # purple
-    "#FF7B72",   # red
-    "#79C0FF",   # sky
-    "#D2A679",   # tan
-    "#56D364",   # lime
+    "#58A6FF",
+    "#3FB950",
+    "#F0883E",
+    "#BC8CFF",
+    "#FF7B72",
+    "#79C0FF",
+    "#D2A679",
+    "#56D364",
 ]
 
 _DEFAULT_WINDOW = 200   # samples kept per trace
 
-class SerialPlotter(QWidget):
-    """
-    Real-time plotter widget.  Drop-in replacement for the placeholder
-    QTextEdit that was in _build_plotter_panel().
 
-    Public API
-    ----------
-    feed(text: str)   - called by main_window via data_received signal
-    clear()           - wipe all traces
-    """
+class SerialPlotter(QWidget):
+    """Live serial plotter. feed() takes raw serial text."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._traces: dict[str, dict] = {}   # name → {buf, curve, colour_idx}
-        # Stays None on the no-pyqtgraph fallback UI, which does not build
-        # a plot to hang a placeholder on.
+        self._traces: dict[str, dict] = {}   # name to buffer, curve and colour
         self._placeholder = None
         self._window = _DEFAULT_WINDOW
-        # Start live. Starting paused made the panel look broken until the
-        # user noticed the Resume button.
         self._paused = False
         self._line_buf = ""                  # partial line accumulator
         self._sample_counter = 0
         self._recording = False
         self._xy_mode = False
-        self._record_data: dict[str, list] = {}  # name -> [(sample, value)]
+        self._record_data: dict[str, list] = {}  # name to list of sample and value
 
         if HAS_PYQTGRAPH:
             self._build_pyqtgraph_ui()
@@ -105,12 +107,12 @@ class SerialPlotter(QWidget):
         )
         self._spin_window.valueChanged.connect(self._on_window_changed)
 
-        self._btn_pause = QPushButton("▶  Resume")
+        self._btn_pause = QPushButton("⏸  Pause")
         self._btn_pause.setFixedWidth(90)
         self._btn_pause.setStyleSheet(
-            f"QPushButton {{ background:{CS_PRIMARY}; color:#fff; "
+            f"QPushButton {{ background:{CS_ACCENT_SOFT}; color:{CS_TEXT}; "
             f"border:none; border-radius:3px; padding:3px 8px; }}"
-            f"QPushButton:hover {{ background:#2EA043; color:#fff; }}"
+            f"QPushButton:hover {{ background:{CS_ACCENT}; color:#fff; }}"
         )
         self._btn_pause.clicked.connect(self._on_pause_toggle)
 
@@ -144,7 +146,7 @@ class SerialPlotter(QWidget):
 
         self._legend_label = QLabel("")
         self._legend_label.setStyleSheet(
-            f"color:{CS_TEXT_MUTED}; background:transparent; font-size:9pt;"
+            f"color:{CS_TEXT_MUTED}; background:transparent; font-size:{ui_pt(9)};"
         )
         self._legend_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
@@ -187,17 +189,20 @@ class SerialPlotter(QWidget):
         self._plot_widget.setLabel("bottom", "Samples")
         self._plot_widget.setLabel("left", "Value")
         self._plot_widget.getAxis("bottom").setStyle(tickFont=None)
+        _mac_plot_text(self._plot_widget.getAxis("bottom").label,
+                       self._plot_widget.getAxis("left").label)
         self._plot_widget.setStyleSheet(
             f"border: 1px solid {CS_ACCENT_SOFT}; border-radius: 4px;"
         )
 
         self._placeholder = pg.TextItem(
-            "Serial Plotter - no data yet.\n"
+            "Serial Plotter: no data yet.\n"
             "From your board: print(f\"{x},{y},{z}\")\n"
             "or labelled:     print(f\"temp={t},hum={h}\")",
             color=CS_TEXT_MUTED,
             anchor=(0.5, 0.5),
         )
+        _mac_plot_text(self._placeholder)
         self._placeholder.setPos(0, 0)
         self._plot_widget.addItem(self._placeholder)
 
@@ -209,23 +214,24 @@ class SerialPlotter(QWidget):
         from .common import QTextEdit
         layout = QVBoxLayout(self)
         lbl = QLabel(
-            "⚠  pyqtgraph not installed.\n"
+            "pyqtgraph is not installed.\n"
             "Run:  pip install pyqtgraph"
         )
         lbl.setAlignment(Qt.AlignCenter)
-        lbl.setStyleSheet(f"color:{CS_WARNING}; font-size:11pt;")
+        lbl.setStyleSheet(f"color:{CS_WARNING}; font-size:{ui_pt(11)};")
         layout.addWidget(lbl)
 
     def feed(self, text: str):
         """Feed raw serial text to the plotter."""
         if not HAS_PYQTGRAPH or self._paused:
             return
+
         self._line_buf += text
         while "\n" in self._line_buf:
             line, self._line_buf = self._line_buf.split("\n", 1)
             self._process_line(line.strip().rstrip("\r"))
-        # Safety: if a stream never sends a newline, _line_buf would grow
-        # forever. Cap it so a runaway/binary stream can't exhaust memory.
+
+        # Cap the partial line in case a stream never sends a newline.
         if len(self._line_buf) > 65536:
             self._line_buf = self._line_buf[-4096:]
 
@@ -233,13 +239,16 @@ class SerialPlotter(QWidget):
         """Remove all traces and reset the plot."""
         if not HAS_PYQTGRAPH:
             return
+
         for info in self._traces.values():
             self._plot_widget.removeItem(info["curve"])
+
         self._traces.clear()
         self._sample_counter = 0
         self._line_buf = ""
         if self._placeholder is not None:
             self._placeholder.setVisible(True)
+
         self._update_legend()
 
     def _process_line(self, line: str):
@@ -261,11 +270,7 @@ class SerialPlotter(QWidget):
             self._push_values(labelled)
             return
 
-        # Tuple format: the #1 format in every Adafruit CircuitPython
-        # plotting tutorial.  print((light.value,)) outputs "(23456,)";
-        # print((x, y, z)) outputs "(1.2, -3.4, 0.5)".
-        # Try this BEFORE plain CSV so that parenthesized lines are handled
-        # correctly instead of failing float("(42") silently.
+        # Tuples, as printed in the Adafruit plotting guides.
         tupled = self._try_parse_tuple(line)
         if tupled is not None:
             named = {f"Ch {i+1}": v for i, v in enumerate(tupled)}
@@ -279,73 +284,50 @@ class SerialPlotter(QWidget):
             return
 
     def _try_parse_labelled(self, line: str):
-        """
-        Accept  temp=23.4,humidity=61  or  a=1 b=2  (space-separated too).
-        Returns dict {name: float} or None if it doesn't look labelled.
-        """
-        # Accept scientific notation and a leading dot: 1e-3 used to parse as
-        # 1 and .5 was rejected outright.
+        """Parse labelled values such as temp=23.4 into a dict, or None."""
         tokens = re.findall(
             r"([A-Za-z_]\w*)\s*=\s*"
             r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)", line)
         if not tokens:
             return None
+
         try:
             return {k: float(v) for k, v in tokens}
         except ValueError:
             return None
 
     def _try_parse_tuple(self, line: str):
-        """
-        Parse Python tuple output from print().
-
-        Adafruit's canonical CircuitPython plotting format:
-          print((light.value,))    -> serial outputs "(23456,)"
-          print((x, y, z))         -> serial outputs "(1.2, -3.4, 0.5)"
-          print((True, False))     -> serial outputs "(True, False)"
-
-        Returns list[float] or None.
-        """
-        # Must start with ( and end with ) to be a tuple line.
+        """Parse print() tuple output such as (23456,) or (1.2, -3.4, 0.5)."""
         if not line.startswith("(") or not line.endswith(")"):
             return None
 
-        # Strip outer parens: "(42,)" -> "42,"
         inner = line[1:-1].strip()
         if not inner:
             return None
 
-        # Split on comma, strip whitespace from each part.
         parts = [p.strip() for p in inner.split(",")]
 
-        # Convert each part to float. Handle:
-        #   - trailing comma in single-value tuples: (42,) -> ["42", ""]
-        #   - True/False from button tutorials: (True, False) -> [1.0, 0.0]
-        #   - integers and floats, positive and negative
         values = []
         for p in parts:
             if not p:
-                continue  # trailing comma in (42,) produces empty string
+                continue
+
             if p == "True":
                 values.append(1.0)
             elif p == "False":
                 values.append(0.0)
             elif p == "None":
-                continue  # skip None values
+                continue
             else:
                 try:
                     values.append(float(p))
                 except ValueError:
-                    return None  # non-numeric content, not a data tuple
+                    return None
 
         return values if values else None
 
     def _try_parse_csv(self, line: str):
-        """
-        Accept   42   or   1.5,-3.2,100   or   0.314 0.309 -0.309
-        Handles comma-separated AND space-separated numbers.
-        Returns list[float] or None.
-        """
+        """Parse comma or space separated numbers, or None."""
         if "," in line:
             parts = [p.strip() for p in line.split(",")]
             try:
@@ -354,6 +336,7 @@ class SerialPlotter(QWidget):
                     return values
             except ValueError:
                 pass
+
         parts = line.split()
         try:
             values = [float(p) for p in parts if p]
@@ -361,6 +344,7 @@ class SerialPlotter(QWidget):
                 return values
         except ValueError:
             pass
+
         return None
 
     def _push_values(self, values: dict):
@@ -370,13 +354,12 @@ class SerialPlotter(QWidget):
             self._placeholder.setVisible(False)
 
         colour_idx = len(self._traces)
-        # Cap distinct traces so a stream with changing labels can't grow them
-        # without bound.
         _MAX_TRACES = 32
         for name, val in values.items():
             if name not in self._traces:
                 if len(self._traces) >= _MAX_TRACES:
-                    continue  # too many distinct series; ignore further new names
+                    continue
+
                 col = _TRACE_COLOURS[colour_idx % len(_TRACE_COLOURS)]
                 colour_idx += 1
                 buf = collections.deque(maxlen=self._window)
@@ -394,11 +377,10 @@ class SerialPlotter(QWidget):
             info = self._traces[name]
             info["buf"].append(val)
 
-        # Update curves: XY mode or normal time mode
         names = list(self._traces.keys())
         if self._xy_mode and len(names) >= 2:
             x_buf = list(self._traces[names[0]]["buf"])
-            self._traces[names[0]]["curve"].setData([], [])  # hide X trace
+            self._traces[names[0]]["curve"].setData([], [])
             for name in names[1:]:
                 info = self._traces[name]
                 y_buf = list(info["buf"])
@@ -414,17 +396,18 @@ class SerialPlotter(QWidget):
         if self._sample_counter % 10 == 0:
             self._plot_widget.enableAutoRange(axis="y")
 
-        # Store data when recording
         if self._recording:
             for name, val in values.items():
                 if name not in self._record_data:
                     self._record_data[name] = []
+
                 self._record_data[name].append((self._sample_counter, val))
 
     def _update_legend(self):
         if not self._traces:
             self._legend_label.setText("")
             return
+
         parts = []
         for name, info in self._traces.items():
             col = info["colour"]
@@ -432,6 +415,7 @@ class SerialPlotter(QWidget):
                 f'<span style="color:{col};">■</span> '
                 f'<span style="color:{CS_TEXT};">{name}</span>'
             )
+
         self._legend_label.setText("  ".join(parts))
 
     def _on_window_changed(self, val: int):
@@ -443,13 +427,11 @@ class SerialPlotter(QWidget):
     def _on_xy_toggle(self, checked):
         """Toggle XY mode."""
         self._xy_mode = checked
-        # Force a redraw of all traces
         if self._traces:
             names = list(self._traces.keys())
             if len(names) >= 2 and checked:
                 x_name = names[0]
                 x_buf = list(self._traces[x_name]["buf"])
-                # Hide the X trace, show others against it
                 self._traces[x_name]["curve"].setData([], [])
                 for name in names[1:]:
                     info = self._traces[name]
@@ -457,14 +439,16 @@ class SerialPlotter(QWidget):
                     n = min(len(x_buf), len(y_buf))
                     if n > 0:
                         info["curve"].setData(x_buf[-n:], y_buf[-n:])
+
                 self._plot_widget.setLabel("bottom", x_name)
             else:
-                # Back to time mode - redraw all normally
                 for name, info in self._traces.items():
                     y = list(info["buf"])
                     x = list(range(self._sample_counter - len(y), self._sample_counter))
                     info["curve"].setData(x, y)
+
                 self._plot_widget.setLabel("bottom", "Samples")
+
             self._plot_widget.enableAutoRange()
 
     def _on_record_toggle(self):
@@ -478,7 +462,6 @@ class SerialPlotter(QWidget):
                 f"QPushButton:hover {{ background:#da3633; color:#fff; }}"
             )
             self._btn_analyze.setEnabled(False)
-            # Auto-resume if paused
             if self._paused:
                 self._on_pause_toggle()
         else:
@@ -489,14 +472,12 @@ class SerialPlotter(QWidget):
                 f"QPushButton:hover {{ background:{CS_DANGER}; color:#fff; }}"
             )
             self._btn_analyze.setEnabled(bool(self._record_data))
-            # Auto-save recorded data to host
             if self._record_data:
                 self._auto_save_recording()
 
     def _on_open_csv(self):
         """Open a CSV file in the analysis view."""
         from PySide6.QtWidgets import QFileDialog
-        # Try to start in the CIRCUITPY drive if available
         start_dir = ""
         try:
             from .circuitpython_mode import detect_circuitpy
@@ -505,31 +486,34 @@ class SerialPlotter(QWidget):
                 start_dir = cp
         except Exception:
             pass
+
         path, _ = QFileDialog.getOpenFileName(
             self, "Open CSV Data File", start_dir,
             "CSV Files (*.csv *.txt *.log);;All Files (*)"
         )
         if not path:
             return
+
         dataset = self._load_csv_file(path)
         if dataset:
             try:
-                self._analyze_dataset(dataset, title=f"Analysis - {os.path.basename(path)}")
+                self._analyze_dataset(dataset, title=f"Analysis: {os.path.basename(path)}")
             except Exception as e:
                 from PySide6.QtWidgets import QMessageBox
                 QMessageBox.critical(self, "Analysis Error", str(e))
 
     def _load_csv_file(self, path: str) -> dict:
-        """Load CSV into dataset format. First column used as X if it looks like an index."""
+        """Load a CSV file into the dataset format."""
         import csv as csv_mod
         dataset = {}
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 reader = csv_mod.reader(f)
                 rows = list(reader)
+
             if not rows:
                 return {}
-            # Detect header
+
             first = rows[0]
             has_header = False
             for cell in first:
@@ -540,6 +524,7 @@ class SerialPlotter(QWidget):
                     except ValueError:
                         has_header = True
                         break
+
             if has_header:
                 headers = [c.strip() or f"col{i}" for i, c in enumerate(first)]
                 data_rows = rows[1:]
@@ -547,16 +532,15 @@ class SerialPlotter(QWidget):
                 headers = [f"col{i}" for i in range(len(first))]
                 data_rows = rows
 
-            # Detect if the first column is an index/time column that should
-            # be the X axis, not a data trace.
+            # A leading index or time column becomes the X axis.
             _INDEX_NAMES = {"sample", "index", "time", "timestamp", "t",
-                            "seconds", "ms", "elapsed", "col0"}
+                            "seconds", "ms", "elapsed"}
             x_col = None
             if headers and headers[0].lower() in _INDEX_NAMES:
                 x_col = 0
+
             data_headers = [h for i, h in enumerate(headers) if i != x_col]
 
-            # Parse the X values if we have an index column
             x_values = []
             if x_col is not None:
                 for row in data_rows:
@@ -565,17 +549,16 @@ class SerialPlotter(QWidget):
                     except (ValueError, IndexError):
                         x_values.append(None)
 
-            # Initialize dataset for data columns only
             for h in data_headers:
                 dataset[h] = []
 
-            # Parse rows
             for idx, row in enumerate(data_rows):
                 x = x_values[idx] if (x_col is not None and idx < len(x_values)
                                        and x_values[idx] is not None) else idx
                 for col_idx, cell in enumerate(row):
                     if col_idx >= len(headers) or col_idx == x_col:
                         continue
+
                     h = headers[col_idx]
                     cell = cell.strip()
                     try:
@@ -583,10 +566,11 @@ class SerialPlotter(QWidget):
                         dataset[h].append((x, val))
                     except (ValueError, IndexError):
                         pass
-            # Remove empty columns
+
             dataset = {k: v for k, v in dataset.items() if v}
         except Exception:
             return {}
+
         return dataset
 
     def _auto_save_recording(self):
@@ -603,11 +587,13 @@ class SerialPlotter(QWidget):
             for data in self._record_data.values():
                 for s, _ in data:
                     all_samples.add(s)
+
             rows = sorted(all_samples)
             lookup = {}
             for name, data in self._record_data.items():
                 for s, v in data:
                     lookup[(name, s)] = v
+
             with open(path, "w", encoding="utf-8") as f:
                 f.write("sample," + ",".join(names) + "\n")
                 for s in rows:
@@ -620,18 +606,18 @@ class SerialPlotter(QWidget):
         """Open dataset in the analysis view."""
         if not dataset:
             return
+
         from PySide6.QtWidgets import (QDialog, QVBoxLayout, QLabel,
                                         QHBoxLayout, QPushButton, QCheckBox)
 
         dlg = QDialog(self)
-        dlg.setWindowTitle(f"Plotter - {title}")
+        dlg.setWindowTitle(f"Plotter: {title}")
         dlg.setMinimumSize(900, 560)
         dlg.setStyleSheet(f"QDialog {{ background: {CS_BG_DEEP}; }}")
         layout = QVBoxLayout(dlg)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(4)
 
-        # --- Stats bar ---
         stats_parts = []
         names_list = list(dataset.keys())
         for name in names_list:
@@ -645,6 +631,7 @@ class SerialPlotter(QWidget):
                     f'min={mn:.2f}  max={mx:.2f}  avg={avg:.2f}  '
                     f'std={std:.2f}  ({len(vals)} pts)'
                 )
+
         stats = QLabel("  |  ".join(stats_parts))
         stats.setStyleSheet(f"color:{CS_TEXT}; font-size:10px; padding:4px;")
         stats.setWordWrap(True)
@@ -655,14 +642,13 @@ class SerialPlotter(QWidget):
         legend_row.addWidget(QLabel("Traces:"))
         trace_curves = {}
 
-        # --- Plot ---
         plot = pg.PlotWidget()
         plot.showGrid(x=True, y=True, alpha=0.2)
         plot.setLabel("bottom", "Sample")
         plot.setLabel("left", "Value")
+        _mac_plot_text(plot.getAxis("bottom").label, plot.getAxis("left").label)
         plot.setMouseEnabled(x=True, y=True)
 
-        # Crosshair + coordinate readout
         vline = pg.InfiniteLine(angle=90, movable=False,
                                 pen=pg.mkPen(CS_TEXT_MUTED, width=1))
         hline = pg.InfiniteLine(angle=0, movable=False,
@@ -670,9 +656,9 @@ class SerialPlotter(QWidget):
         plot.addItem(vline, ignoreBounds=True)
         plot.addItem(hline, ignoreBounds=True)
         cursor_label = pg.TextItem("", color=CS_TEXT, anchor=(0, 1))
+        _mac_plot_text(cursor_label)
         plot.addItem(cursor_label, ignoreBounds=True)
 
-        # Per-point hover: find nearest point and show its value
         all_curve_data = []
         import bisect as _bisect
 
@@ -680,24 +666,26 @@ class SerialPlotter(QWidget):
             pos = evt if hasattr(evt, "x") else evt[0]
             if not plot.sceneBoundingRect().contains(pos):
                 return
+
             mp = plot.plotItem.vb.mapSceneToView(pos)
             vline.setPos(mp.x())
             hline.setPos(mp.y())
-            # Find nearest point across all visible traces
             best = None
             best_dist = float("inf")
             for cname, cx, cy, curve in all_curve_data:
                 if not curve.isVisible():
                     continue
+
                 if not cx:
                     continue
-                # Binary search for nearest x
+
                 idx = _bisect.bisect_left(cx, mp.x())
                 for check in (max(0, idx - 1), min(idx, len(cx) - 1)):
                     dx = abs(cx[check] - mp.x())
                     if dx < best_dist:
                         best_dist = dx
                         best = (cname, cx[check], cy[check])
+
             if best:
                 cursor_label.setText(
                     f"x={mp.x():.1f}  y={mp.y():.3f}\n"
@@ -705,10 +693,11 @@ class SerialPlotter(QWidget):
                 )
             else:
                 cursor_label.setText(f"x={mp.x():.1f}  y={mp.y():.3f}")
+
             cursor_label.setPos(mp.x(), mp.y())
+
         plot.scene().sigMouseMoved.connect(_mouse_moved)
 
-        # Draw traces + build clickable legend checkboxes
         colour_idx = 0
         for name in names_list:
             data = dataset[name]
@@ -720,7 +709,6 @@ class SerialPlotter(QWidget):
             trace_curves[name] = curve
             all_curve_data.append((name, x, y, curve))
 
-            # Clickable legend checkbox
             cb = QCheckBox(name)
             cb.setChecked(True)
             cb.setStyleSheet(
@@ -732,38 +720,38 @@ class SerialPlotter(QWidget):
 
         legend_row.addStretch()
 
-        # XY mode toggle for parametric/phase plots
         if len(names_list) >= 2:
             xy_cb = QCheckBox("XY")
             xy_cb.setToolTip("Use first column as X axis (parametric/phase plots)")
-            xy_cb.setStyleSheet(f"QCheckBox {{ color: {CS_ACCENT}; font-weight: bold; font-size: 10px; }}")
+            xy_cb.setStyleSheet(
+                f"QCheckBox {{ color: {CS_ACCENT}; font-weight: bold; font-size: 10px; }}")
+
             def _toggle_xy(checked):
                 if checked and len(names_list) >= 2:
                     x_name = names_list[0]
                     x_data = [v for _, v in dataset[x_name]]
-                    # Hide the first trace, replot others against it
                     trace_curves[x_name].setData([], [])
                     for i, name in enumerate(names_list[1:]):
                         y_data = [v for _, v in dataset[name]]
                         n = min(len(x_data), len(y_data))
                         trace_curves[name].setData(x_data[:n], y_data[:n])
-                        # Update all_curve_data for hover
                         all_curve_data[i + 1] = (name, x_data[:n], y_data[:n], trace_curves[name])
+
                     plot.setLabel("bottom", x_name)
                     plot.enableAutoRange()
                 else:
-                    # Restore normal index-based plotting
                     for i, name in enumerate(names_list):
                         x = [s for s, _ in dataset[name]]
                         y = [v for _, v in dataset[name]]
                         trace_curves[name].setData(x, y)
                         all_curve_data[i] = (name, x, y, trace_curves[name])
+
                     plot.setLabel("bottom", "Sample")
                     plot.enableAutoRange()
+
             xy_cb.toggled.connect(_toggle_xy)
             legend_row.addWidget(xy_cb)
 
-        # Sample count label
         total = sum(len(d) for d in dataset.values())
         count_lbl = QLabel(f"{total} samples")
         count_lbl.setStyleSheet(f"color:{CS_TEXT_MUTED}; font-size:10px;")
@@ -772,9 +760,7 @@ class SerialPlotter(QWidget):
         layout.addLayout(legend_row)
         layout.addWidget(plot, stretch=1)
 
-        # --- Buttons ---
         btn_row = QHBoxLayout()
-        # Auto-fit button
         fit_btn = QPushButton("Auto Fit")
         fit_btn.setFixedWidth(80)
         fit_btn.clicked.connect(lambda: plot.enableAutoRange())
@@ -799,16 +785,19 @@ class SerialPlotter(QWidget):
         )
         if not path:
             return
+
         names = list(dataset.keys())
         all_samples = set()
         for data in dataset.values():
             for s, _ in data:
                 all_samples.add(s)
+
         rows = sorted(all_samples)
         lookup = {}
         for name, data in dataset.items():
             for s, v in data:
                 lookup[(name, s)] = v
+
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("sample," + ",".join(names) + "\n")
@@ -822,6 +811,7 @@ class SerialPlotter(QWidget):
         """Open recorded data in the analysis view."""
         if not self._record_data:
             return
+
         try:
             self._analyze_dataset(self._record_data, title="Recorded Data Analysis")
         except Exception as e:

@@ -6,8 +6,14 @@ htmldelegate --- QStyledItemDelegate delegate. Draws HTML
 from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, \
                             QStyleOptionViewItem
 from PySide6.QtGui import QAbstractTextDocumentLayout, \
-                        QTextDocument, QPalette
-from PySide6.QtCore import QSize
+                        QTextDocument, QPalette, QColor
+from PySide6.QtCore import QSize, Qt
+
+import re
+
+# Strips colour from <font> tags so the selected row uses the selection
+# colour.
+_FONT_COLOR_RE = re.compile(r'\s*color\s*=\s*"[^"]*"', re.IGNORECASE)
 
 _HTML_ESCAPE_TABLE = \
 {
@@ -33,7 +39,7 @@ class HTMLDelegate(QStyledItemDelegate):
     http://stackoverflow.com/questions/1956542/how-to-make-item-view-render-rich-html-text-in-qt/1956781#1956781
     """
     def paint(self, painter, option, index):
-        
+
         try:
             option.state &= ~QStyle.State_HasFocus  # never draw focus rect
 
@@ -42,36 +48,35 @@ class HTMLDelegate(QStyledItemDelegate):
 
             style = QApplication.style() if options.widget is None else options.widget.style()
 
-            # Read the HTML from the model, not from options.text which may
-            # be empty in some PySide6 builds (Bug 28).
-            html = index.data(0)  # Qt.ItemDataRole.DisplayRole == 0
-            if not html:
-                html = options.text or ""
+            # option.text is empty in this PySide build, so read the model.
+            itemHtml = index.data(Qt.ItemDataRole.DisplayRole)
+            if itemHtml is None:
+                itemHtml = ""
+            selected = bool(option.state & QStyle.State_Selected)
+            if selected:
+                # Strip inline <font color> so our explicit text colour applies.
+                itemHtml = _FONT_COLOR_RE.sub('', itemHtml)
 
             doc = QTextDocument()
             doc.setDocumentMargin(1)
-            doc.setHtml(html)
+            doc.setHtml(itemHtml)
             if options.widget is not None:
                 doc.setDefaultFont(options.widget.font())
 
             options.text = ""
-            style.drawControl(QStyle.CE_ItemViewItem, options, painter)
+
+            # Fill every row; the list sits on the editor viewport and would
+            # show code through it.
+            painter.save()
+            if selected:
+                painter.fillRect(option.rect, QColor("#264f78"))  # selection bar
+            else:
+                painter.fillRect(option.rect, QColor("#15191E"))  # popup background
+            painter.restore()
 
             ctx = QAbstractTextDocumentLayout.PaintContext()
-
-            # Bug 29: on dark themes unselected rows were invisible because
-            # only the selected row had its colour set. Paint an explicit
-            # selection bar and set text colour for both states.
-            if option.state & QStyle.State_Selected:
-                ctx.palette.setColor(
-                    QPalette.ColorRole.Text,
-                    option.palette.color(QPalette.ColorGroup.Active,
-                                         QPalette.ColorRole.HighlightedText))
-            else:
-                ctx.palette.setColor(
-                    QPalette.ColorRole.Text,
-                    option.palette.color(QPalette.ColorGroup.Active,
-                                         QPalette.ColorRole.Text))
+            if selected:
+                ctx.palette.setColor(QPalette.ColorRole.Text, QColor("#ffffff"))
 
             textRect = style.subElementRect(QStyle.SE_ItemViewItemText, options)
             painter.save()
@@ -80,7 +85,7 @@ class HTMLDelegate(QStyledItemDelegate):
 
             painter.restore()
         except RuntimeError as e:
-            print(f"Caught a RuntimeError in paint: {e}")
+            pass
 
     def sizeHint(self, option, index):
         """QStyledItemDelegate.sizeHint implementation
@@ -88,14 +93,15 @@ class HTMLDelegate(QStyledItemDelegate):
         options = QStyleOptionViewItem(option)
         self.initStyleOption(options,index)
 
-        # Read from model, not options.text (Bug 28).
-        html = index.data(0)
-        if not html:
-            html = options.text or ""
-
         doc = QTextDocument()
         doc.setDocumentMargin(1)
         #  bad long (multiline) strings processing doc.setTextWidth(options.rect.width())
-        doc.setHtml(html)
-        return QSize(int(doc.idealWidth()),
-                     int(doc.size().height()))
+        itemHtml = index.data(Qt.ItemDataRole.DisplayRole)
+        if itemHtml is None:
+            itemHtml = ""
+        doc.setHtml(itemHtml)
+        if options.widget is not None:
+            doc.setDefaultFont(options.widget.font())
+        # Use the document height so rows are not spaced out.
+        docSize = doc.documentLayout().documentSize()
+        return QSize(int(doc.idealWidth()), int(docSize.height()))

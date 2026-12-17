@@ -2,9 +2,6 @@
 =========================================================
 """
 
-# Enable short-form enum access (Qt.Key.Key_X instead of Qt.Key.Key_X)
-# This maintains compatibility with the existing codebase without
-# rewriting hundreds of enum references.
 import os
 os.environ.setdefault("QT_API", "pyside6")
 
@@ -490,7 +487,14 @@ class Qutepart(QPlainTextEdit):
         pass  # suppress dockstring for non-public method
         """ Qt 5.big automatically changes font when adding document to workspace. Workaround this bug """
         super().setFont(self._fontBackup)
-        return super().showEvent(ev)
+        result = super().showEvent(ev)
+        # A hidden editor is not highlighted until it is shown.
+        if self._highlighter is not None:
+            try:
+                self._highlighter.resume()
+            except RuntimeError:
+                pass
+        return result
 
     def _updateTabStopWidth(self):
         """Update tabstop width after font or indentation changed
@@ -523,6 +527,32 @@ class Qutepart(QPlainTextEdit):
     @text.setter
     def text(self, text):
         self.setPlainText(text)
+
+    def setPlainText(self, text):
+        """Replace the whole text.
+
+        QPlainTextEdit.setPlainText() clears the document, and Qt keeps its
+        list of cursors across that clear. The clear makes this editor
+        replace its extra selections, which destroys cursors that are still
+        in the saved list. Qt then writes to that freed memory, which showed
+        up as random crashes on closing tabs and on exit. Replacing the text
+        as one edit never goes through the clear.
+        """
+        doc = self.document()
+        undo = doc.isUndoRedoEnabled()
+        doc.setUndoRedoEnabled(False)
+        cursor = QTextCursor(doc)
+        cursor.beginEditBlock()
+        cursor.select(QTextCursor.SelectionType.Document)
+        cursor.insertText(text)
+        cursor.endEditBlock()
+        doc.setUndoRedoEnabled(undo)
+        for margin in self._margins:
+            margin.clear()
+        doc.setModified(False)
+        cursor.setPosition(0)
+        self.setTextCursor(cursor)
+        self.verticalScrollBar().setValue(0)
 
     def textForSaving(self):
         """Get text with correct EOL symbols. Use this method for saving a file to storage
@@ -663,12 +693,19 @@ class Qutepart(QPlainTextEdit):
     def lintMarks(self, marks):
         if self._lintMarks != marks:
             self._lintMarks = marks
+            self._refreshMarkArea()
             self.update()
 
     def _clearLintMarks(self):
-        if not self._lintMarks:
+        if self._lintMarks:
             self._lintMarks = {}
+            self._refreshMarkArea()
             self.update()
+
+    def _refreshMarkArea(self):
+        markMargin = self.getMargin("mark_area")
+        if markMargin is not None and hasattr(markMargin, "refreshVisibility"):
+            markMargin.refreshVisibility()
 
     @property
     def vimModeEnabled(self):
@@ -1000,8 +1037,6 @@ class Qutepart(QPlainTextEdit):
                 try:
                     self._indenter.autoIndentBlock(cursor.block())
                 except Exception:
-                    # Indenter failure degrades to "no indent this line"
-                    # instead of crashing the editor.
                     pass
         self.ensureCursorVisible()
 
@@ -1098,7 +1133,11 @@ class Qutepart(QPlainTextEdit):
         elif shouldAutoIndent(event):
                 with self:
                     super(Qutepart, self).keyPressEvent(event)
-                    self._indenter.autoIndentBlock(cursor.block(), event.text())
+                    # Auto indent must never stop the keystroke going in.
+                    try:
+                        self._indenter.autoIndentBlock(cursor.block(), event.text())
+                    except Exception:
+                        pass
         else:
             if self._vim is not None:
                 if self._vim.keyPressEvent(event):
@@ -1129,11 +1168,10 @@ class Qutepart(QPlainTextEdit):
 
             if textTyped or \
             (event.key() == Qt.Key.Key_Backspace and self._completer.isVisible()):
+                # A completer failure must never break typing.
                 try:
                     self._completer.invokeCompletionIfAvailable()
                 except Exception:
-                    # Completer failure degrades to "no popup" instead of
-                    # crashing the editor.
                     pass
 
         super(Qutepart, self).keyReleaseEvent(event)
@@ -1221,7 +1259,7 @@ class Qutepart(QPlainTextEdit):
                     xPos = (leftCursorRect.x() + rightCursorRect.x()) // 2
                     painter.drawRect(QRect(int(xPos), int(middleHeight), 2, 2))
                 else:
-                    painter.setPen(QColor(Qt.gray).lighter(factor=120))
+                    painter.setPen(QColor(Qt.gray).lighter(120))
                     painter.drawLine(int(leftCursorRect.x() + 3), int(middleHeight),
                                      int(rightCursorRect.x() - 3), int(middleHeight))
 
@@ -1308,10 +1346,10 @@ class Qutepart(QPlainTextEdit):
         Draw indentation markers after main contents is drawn
         """
         super(Qutepart, self).paintEvent(event)
+        # Decoration only; an exception here would repeat on every paint.
         try:
             self._drawIndentMarkersAndEdge(event.rect())
         except Exception:
-            # Decoration failure must never break the text paint.
             pass
 
     def _currentLineExtraSelections(self):

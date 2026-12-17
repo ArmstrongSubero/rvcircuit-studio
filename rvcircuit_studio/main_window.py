@@ -13,18 +13,23 @@
 # limitations under the License.
 
 from .common import *
-from .filesystem import CustomFileSystemModel, WorkspaceFilterProxy
+from PySide6.QtCore import QModelIndex
+from .filesystem import (CustomFileSystemModel, WorkspaceFilterProxy, name_problem,
+                         files_to_mime, files_from_mime, paste_items)
 from .toolbar import ToolbarManager
 from .snippets import SnippetManager
 from .editor_ui import EditorWidget
 from .findreplace import FindReplaceWidget
-from .circuitpython_mode import BoardWatcher, BoardStatus, safe_write, save_to_board, detect_circuitpy, read_boot_out, check_cp_version_async
+from .file_watch import disk_stamp
+from .circuitpython_mode import (BoardWatcher, BoardStatus, safe_write, save_to_board,
+                                 detect_circuitpy, read_boot_out, check_cp_version_async,
+                                 is_baochip)
 from .repl_widget import REPLWidget
 from .settings import SettingsDialog
 from .plotter import SerialPlotter
 from .debugger_panel import DebuggerPanel
 
-_CP_STARTER_TEMPLATE = """# code.py - CircuitPython Starter
+_CP_STARTER_TEMPLATE = """# code.py, CircuitPython starter
 # RV Circuit Studio
 
 import board
@@ -41,30 +46,23 @@ while True:
     time.sleep(0.5)
 """
 
+
+def _is_under(path: str, root: str) -> bool:
+    """True when path is root or inside it."""
+    p = os.path.normcase(os.path.abspath(path))
+    r = os.path.normcase(os.path.abspath(root)).rstrip(os.sep)
+    return p == r or p.startswith(r + os.sep)
+
+
 def _strip_dirty(title: str) -> str:
-    """Drop the trailing " *" dirty marker without eating asterisks that are
-    part of the filename. rstrip(" *") removed every trailing star."""
+    """Remove the trailing " *" dirty marker."""
     return title[:-2] if title.endswith(" *") else title
 
 
 class CircuitStudioEditor(QWidget):
-    """
-    Main editor widget for RV Circuit Studio.
-    Layout:
-        ┌────────────────────────────────────────┐
-        │  Toolbar                               │
-        ├──────────┬─────────────────────────────┤
-        │ Explorer │  Editor tabs                │
-        │          │                             │
-        │ Snippets ├─────────────────────────────┤
-        │          │  REPL / Plotter tabs        │
-        └──────────┴─────────────────────────────┘
-    """
+    """Main editor widget for RV Circuit Studio."""
 
-    # Emitted from the auto-install worker thread; Qt queues it onto the UI
-    # thread (QTimer.singleShot from a worker thread does NOT fire reliably).
     _autoinstall_done = Signal(object, object)  # installed, skipped
-    # Emitted from the CP-version-check worker thread (same threading rule).
     _cp_update_found = Signal(str, str, str)    # board_ver, latest_ver, url
 
     def __init__(self, window: QMainWindow, project_dir=None):
@@ -73,7 +71,9 @@ class CircuitStudioEditor(QWidget):
         self.current_project_directory = project_dir
         self._board_drive = None
         self._repl_port   = None
-        self._repl_running = True  # assume code is running when connected
+        self._repl_running = False
+        self._manual_port = None
+        self._saving_for_run = False
         self._autoinstall_done.connect(self._on_autoinstall_done)
         self._cp_update_found.connect(self._on_cp_update_found)
 
@@ -87,7 +87,6 @@ class CircuitStudioEditor(QWidget):
 
         self._build_board_status_bar()
 
-        # Inline debug bar - shown only during debug sessions, matching
         self._debug_bar = self._build_debug_bar()
         self._debug_bar.setVisible(False)
         self.main_layout.addWidget(self._debug_bar)
@@ -110,6 +109,8 @@ class CircuitStudioEditor(QWidget):
         self.fileView.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.fileView.customContextMenuRequested.connect(self.show_context_menu)
         self.fileView.setRootIsDecorated(True)
+        self.fileView.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._build_tree_actions()
         _init_root = self.current_project_directory
         if not _init_root or not os.path.isdir(_init_root):
             _init_root = (
@@ -117,6 +118,7 @@ class CircuitStudioEditor(QWidget):
                 if os.path.isdir(os.path.join(os.path.expanduser("~"), "Documents"))
                 else os.path.expanduser("~")
             )
+
         _src = self.fileSystemModel.setRootPath(_init_root)
         self.fileView.setRootIndex(self.proxyModel.mapFromSource(_src))
 
@@ -158,13 +160,20 @@ class CircuitStudioEditor(QWidget):
 
         tab_bar = QWidget()
         tab_bar.setFixedHeight(32)
-        tab_bar.setStyleSheet(f"background: #1e1e2e; border-top: 1px solid #3a3a5c;")
+        tab_bar.setStyleSheet("background: #1e1e2e; border-top: 1px solid #3a3a5c;")
         tab_bar_layout = QHBoxLayout(tab_bar)
         tab_bar_layout.setContentsMargins(4, 0, 4, 0)
         tab_bar_layout.setSpacing(2)
 
-        _btn_style_active   = f"QPushButton {{ background: {CS_ACCENT}; color: #fff; border: none; padding: 4px 14px; border-radius: 3px; font-weight: bold; }}"
-        _btn_style_inactive = f"QPushButton {{ background: transparent; color: #aaa; border: none; padding: 4px 14px; border-radius: 3px; }} QPushButton:hover {{ background: #2a2a4a; color: #fff; }}"
+        _btn_style_active = (
+            f"QPushButton {{ background: {CS_ACCENT}; color: #fff; border: none; "
+            "padding: 4px 14px; border-radius: 3px; font-weight: bold; }"
+        )
+        _btn_style_inactive = (
+            "QPushButton { background: transparent; color: #aaa; border: none; "
+            "padding: 4px 14px; border-radius: 3px; } "
+            "QPushButton:hover { background: #2a2a4a; color: #fff; }"
+        )
 
         self.repl_tab_btn    = QPushButton("REPL")
         self.plotter_tab_btn = QPushButton("Plotter")
@@ -183,7 +192,7 @@ class CircuitStudioEditor(QWidget):
 
         _btn_style_clear = (
             f"QPushButton {{ background: transparent; color: {CS_TEXT_MUTED}; "
-            f"border: none; padding: 4px 10px; border-radius: 3px; font-size: 9pt; }}"
+            f"border: none; padding: 4px 10px; border-radius: 3px; font-size: {ui_pt(9)}; }}"
             f"QPushButton:hover {{ background: {CS_DANGER}; color: #fff; }}"
         )
         self.repl_clear_btn = QPushButton("✕ Clear")
@@ -219,7 +228,8 @@ class CircuitStudioEditor(QWidget):
         self.debugger_panel._config_page.setVisible(True)
         _dsp_layout.addWidget(self.debugger_panel._config_page)
         _watch_lbl = QLabel("  Watch Values:")
-        _watch_lbl.setStyleSheet(f"color: {CS_ACCENT}; font-weight: bold; font-size: 11px; padding: 4px 0;")
+        _watch_lbl.setStyleSheet(
+            f"color: {CS_ACCENT}; font-weight: bold; font-size: 11px; padding: 4px 0;")
         _dsp_layout.addWidget(_watch_lbl)
         self.debugger_panel._watch_display.setParent(self._debug_side_panel)
         self.debugger_panel._watch_display.setVisible(True)
@@ -257,17 +267,30 @@ class CircuitStudioEditor(QWidget):
         self.board_watcher.board_status_changed.connect(self._on_board_status_changed)
         self.board_watcher.start()
 
-        # Global stop shortcut. Ctrl+C can't be used app-wide (it's Copy), so
-        # Ctrl+. sends Ctrl+C (0x03) to the board from any focused pane.
+        # Ctrl+C is Copy, so Ctrl+. interrupts the board from anywhere.
         self._stop_shortcut = QShortcut(QKeySequence("Ctrl+."), self.window)
         self._stop_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
         self._stop_shortcut.activated.connect(self._global_interrupt)
 
+        from .file_watch import install_file_watch
+        from .tab_menu import install_tab_menu
+        from .shortcuts import install_shortcuts
+        self._closed_files = []
+        from . import completion
+        completion.set_host(self)
+        install_file_watch(self)
+        install_tab_menu(self)
+        install_shortcuts(self)
+
         self.toolbar_manager.initial_port_scan()
+        self.repl_panel.raw_run_finished.connect(self._on_raw_run_finished)
+        if self._board_cfg().get("manual_mode"):
+            self.toolbar_manager.set_manual_checked(True)
+            QTimer.singleShot(3000, self._restore_manual)
+
         if project_dir:
             self._open_project(project_dir)
 
-        # Apply font sizes from config on startup.
         config = self._load_config()
         editor_fs = int(config.get("editor", {}).get("font_size", 10))
         self.apply_font_size_to_all_tabs(editor_fs)
@@ -290,17 +313,17 @@ class CircuitStudioEditor(QWidget):
         row.addWidget(self.board_dot)
 
         self.board_label = QLabel("No board connected")
-        self.board_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+        self.board_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
         row.addWidget(self.board_label)
 
         row.addStretch()
 
         self.drive_label = QLabel("")
-        self.drive_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+        self.drive_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
         row.addWidget(self.drive_label)
 
         self.port_label = QLabel("")
-        self.port_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+        self.port_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
         row.addWidget(self.port_label)
 
         self.main_layout.addWidget(self.board_status_widget)
@@ -309,26 +332,29 @@ class CircuitStudioEditor(QWidget):
         if status == BoardStatus.CONNECTED:
             self.board_dot.setStyleSheet(f"color: {CS_SUCCESS}; font-size: 10px;")
             self.board_label.setText("Board connected")
-            self.board_label.setStyleSheet(f"color: {CS_SUCCESS}; font-size: 9pt;")
+            self.board_label.setStyleSheet(f"color: {CS_SUCCESS}; font-size: {ui_pt(9)};")
         elif status == BoardStatus.PARTIAL:
             self.board_dot.setStyleSheet(f"color: {CS_WARNING}; font-size: 10px;")
             self.board_label.setText("Drive found (no REPL)")
-            self.board_label.setStyleSheet(f"color: {CS_WARNING}; font-size: 9pt;")
+            self.board_label.setStyleSheet(f"color: {CS_WARNING}; font-size: {ui_pt(9)};")
         else:
             self.board_dot.setStyleSheet(f"color: {CS_DANGER}; font-size: 10px;")
             self.board_label.setText("No board connected")
-            self.board_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+            self.board_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
 
         self.drive_label.setText(f"Drive: {drive}" if drive else "")
         self.port_label.setText(f"  Port: {port}" if port else "")
 
     def _on_board_connected(self, drive: str, port: str):
+        if self._manual_port is not None or self.toolbar_manager.manual_checked():
+            self._manual_port = None
+            self.toolbar_manager.set_manual_checked(False)
+            self._save_board_cfg(manual_mode=False)
+
         self._board_drive = drive
         self._repl_port   = port
 
-        # Clean up any stale debug instrumentation files left from a
-        # previous session. If these are on the board when it reloads,
-        # CircuitPython crashes trying to run them without the IDE.
+        # Leftover debug copies crash the board on reload without the IDE.
         try:
             from .cp_debugger import cleanup_debug_files
             cleanup_debug_files(drive)
@@ -337,10 +363,11 @@ class CircuitStudioEditor(QWidget):
 
         boot = read_boot_out(drive)
         self._cp_version  = boot.get("version", "9")
-        # read_boot_out returns "" when nothing parsed. Fall back here rather
-        # than inside it, so callers can tell "unknown" from a real 9.x board.
         self._cp_major    = boot.get("major") or "9"
         self._board_name  = boot.get("board", "")
+        self._is_baochip  = is_baochip(boot)
+        self._board_id    = boot.get("board_id") or None
+        self.toolbar_manager.set_baochip_mode(self._is_baochip)
 
         if boot.get("version"):
             status_msg = (
@@ -349,14 +376,13 @@ class CircuitStudioEditor(QWidget):
                 f"Drive: {drive}  Port: {port}"
             )
         else:
-            status_msg = f"Board connected - Drive: {drive}  Port: {port}"
+            status_msg = f"Board connected  |  Drive: {drive}  Port: {port}"
+
         self._set_board_status_ui(BoardStatus.CONNECTED, drive, port)
         self.window.statusBar().showMessage(status_msg, 8000)
 
         if boot.get("version") and boot.get("board_id"):
-            # The callback fires on a worker thread; emit a signal so Qt
-            # marshals the dialog onto the UI thread (a QTimer from the worker
-            # thread would not fire reliably).
+            # Called on a worker thread, so hand off through a signal.
             check_cp_version_async(
                 boot["version"], boot.get("board_id", ""),
                 lambda bv, lv, url: self._cp_update_found.emit(bv, lv, url)
@@ -370,29 +396,28 @@ class CircuitStudioEditor(QWidget):
         config = self._load_config()
         if config.get("board", {}).get("auto_connect", True) and port:
             baud = int(self.toolbar_manager.baud_combo.currentText() or "115200")
-            self.repl_panel.connect(port, baud)
-            self._update_repl_btn(connected=True)
+            ok = self.repl_panel.connect(port, baud)
+            self._update_repl_btn(connected=bool(ok))
             self.bottom_panel.setVisible(True)
             self._switch_bottom_tab(0)
 
-            # Soft-reboot to start code.py on connect.
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(500, lambda: self.repl_panel._write_bytes(b'\x04'))
-            self._repl_running = True
-            self._set_run_btn_state(running=True)
+            if ok:
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(500, lambda: self.repl_panel._write_bytes(b'\x04'))
+                self._repl_running = True
+                self._set_run_btn_state(running=True)
 
             idx = self.toolbar_manager.port_combo.findText(port)
             if idx < 0:
                 self.toolbar_manager.port_combo.addItem(port)
                 idx = self.toolbar_manager.port_combo.findText(port)
+
             self.toolbar_manager.port_combo.setCurrentIndex(idx)
 
         self.debugger_panel.set_drive(drive)
         self.debugger_panel.set_repl(self.repl_panel)
 
     def _on_cp_update_found(self, board_ver, latest_ver, url):
-        """Runs on the UI thread (via signal) when a newer CircuitPython is
-        available, so the dialog is created safely on the GUI thread."""
         reply = QMessageBox.question(
             self.window,
             "CircuitPython Update Available",
@@ -409,36 +434,40 @@ class CircuitStudioEditor(QWidget):
 
     def _on_board_disconnected(self):
         self._board_drive = None
+        self._board_id    = None
         self._repl_port   = None
+        self._is_baochip  = False
+        self._perm_save_busy = False
+        self.toolbar_manager.set_baochip_mode(False)
         self._set_board_status_ui(BoardStatus.DISCONNECTED)
         if self.repl_panel.is_connected:
             self.repl_panel.disconnect()
+
         self._update_repl_btn(connected=False)
         self._repl_running = False
         self._set_run_btn_state(running=False)
         self.debugger_panel.set_drive(None)
         restore_dir = getattr(self, '_pre_board_project_dir', None)
-        if restore_dir and os.path.isdir(restore_dir):
-            self._open_project(restore_dir)
-        else:
-            fallback = (
-                os.path.join(os.path.expanduser("~"), "Documents")
-                if os.path.isdir(os.path.join(os.path.expanduser("~"), "Documents"))
-                else os.path.expanduser("~")
-            )
-            source_idx = self.fileSystemModel.setRootPath(fallback)
-            proxy_idx  = self.proxyModel.mapFromSource(source_idx)
-            self.fileView.setRootIndex(proxy_idx)
-            self.current_project_directory = fallback
+        workspace = self._load_config().get("workspace_directory", "")
+        for d in (restore_dir, self.current_project_directory, workspace):
+            if d and os.path.isdir(d):
+                self._open_project(d)
+                return
+
+        backups = os.path.join(os.path.expanduser("~"), "CircuitStudioBackups")
+        try:
+            os.makedirs(backups, exist_ok=True)
+            self._open_project(backups)
+        except OSError:
+            pass
 
     def _on_board_status_changed(self, status: str):
         drive = self.board_watcher.drive_path or ""
-        port  = self.board_watcher.repl_port  or ""
+        port  = self.board_watcher.repl_port or ""
         self._set_board_status_ui(status, drive, port)
 
     def _global_interrupt(self):
-        """Stop the running program from anywhere (Ctrl+.). Sends Ctrl+C to the
-        board and makes the REPL visible so the user sees it halt."""
+        """Send Ctrl+C to the board from anywhere and show the REPL."""
         if getattr(self.repl_panel, "is_connected", False):
             self.repl_panel.send_interrupt()
             self._repl_running = False
@@ -446,34 +475,39 @@ class CircuitStudioEditor(QWidget):
             self.bottom_panel.setVisible(True)
             self._switch_bottom_tab(0)
             self.repl_panel.setFocus()
-            self.window.statusBar().showMessage("■ Sent Ctrl+C - stopped", 3000)
+            self.window.statusBar().showMessage("Stopped", 3000)
         else:
             self.window.statusBar().showMessage("No board connected to stop.", 3000)
 
     def run_on_board(self):
-        """Run button toggle: if running → stop (Ctrl+C), if stopped → save and run."""
+        """Stop the board if running, otherwise save to the board and run."""
         if self._repl_running:
             if self.repl_panel.is_connected:
                 self.repl_panel._write_bytes(b'\x03')
+
             self._repl_running = False
             self._set_run_btn_state(running=False)
-            self.window.statusBar().showMessage("■ Stopped", 3000)
+            self.window.statusBar().showMessage("Stopped", 3000)
         else:
             drive = self._board_drive or detect_circuitpy()
             if not drive:
-                QMessageBox.warning(self.window, "No Board",
-                                    "No CIRCUITPY drive detected.\n\n"
-                                    "Connect a CircuitPython board and try again.")
+                if self._manual_ready():
+                    self._run_manual()
+                elif not self._board_cfg().get("ask_manual", True):
+                    QMessageBox.warning(self.window, "No Board",
+                                        "No CIRCUITPY drive detected.\n\n"
+                                        "Connect a board, or tick Manual and pick a port.")
+
                 return
+
             code = self._get_current_editor_text()
             if code is None:
                 return
+
             config   = self._load_config()
             filename = config.get("board", {}).get("filename", "code.py")
 
-            # The current tab's text is what gets written to the entry point.
-            # Running while a helper module has focus would silently overwrite
-            # code.py with that module, so confirm when the names disagree.
+            # Run writes the current tab to the entry file, so confirm first.
             idx = self.editor_tab_widget.currentIndex()
             widget = self.editor_tab_widget.widget(idx) if idx >= 0 else None
             cur_path = getattr(widget, '_file_path', None)
@@ -481,9 +515,7 @@ class CircuitStudioEditor(QWidget):
             if cur_name and cur_name != filename:
                 reply = QMessageBox.question(
                     self.window, "Overwrite Board Entry Point?",
-                    f"The current tab is {cur_name}, but Run writes to "
-                    f"{filename} on the board.\n\n"
-                    f"This will replace {filename} with the contents of "
+                    f"Run will replace {filename} on the board with "
                     f"{cur_name}.\n\nContinue?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No
@@ -491,46 +523,432 @@ class CircuitStudioEditor(QWidget):
                 if reply != QMessageBox.StandardButton.Yes:
                     return
 
-            ok = save_to_board(code, drive, filename)
-            if ok:
-                # "save locally as well as on the board so code isn't lost if
-                # the board breaks or corrupts").
-                try:
-                    proj = self.current_project_directory
-                    if proj:
-                        backup_path = os.path.join(proj, filename)
-                        from .cp_debugger import _safe_write
-                        _safe_write(backup_path, code)
-                except Exception:
-                    pass
-                self._repl_running = True
-                self._set_run_btn_state(running=True)
+            if not self._entry_runs(drive, filename):
+                return
+
+            if self.repl_panel.is_connected:
+                self._run_at_prompt(code, drive, filename, cur_name)
+                return
+
+            self._write_and_run(code, drive, filename, cur_name)
+
+    def _run_at_prompt(self, code, drive, filename, cur_name):
+        """Stop the board and wait for the prompt before writing."""
+        from PySide6.QtCore import QTimer
+        seen = []
+        hook = seen.append
+        self.repl_panel.data_received.connect(hook)
+        self.repl_panel._write_bytes(b'\x03')
+        QTimer.singleShot(200, lambda: self.repl_panel._write_bytes(b'\r'))
+        self.window.statusBar().showMessage("Stopping the board...", 3000)
+        start = time.monotonic()
+
+        def check():
+            if ">>>" not in "".join(seen)[-200:] and time.monotonic() - start < 3:
+                QTimer.singleShot(100, check)
+                return
+
+            try:
+                self.repl_panel.data_received.disconnect(hook)
+            except (RuntimeError, TypeError):
+                pass
+
+            self._write_and_run(code, drive, filename, cur_name)
+
+        QTimer.singleShot(300, check)
+
+    def _write_and_run(self, code, drive, filename, cur_name):
+        ok = save_to_board(code, drive, filename)
+        if ok:
+            try:
+                proj = self.current_project_directory
+                on_board = bool(proj) and _is_under(proj, drive)
+                # Keep a local copy of the entry file.
+                if proj and not on_board and (not cur_name or cur_name == filename):
+                    backup_path = os.path.join(proj, filename)
+                    safe_write(backup_path, code)
+            except Exception:
+                pass
+
+            self._repl_running = True
+            self._set_run_btn_state(running=True)
+            self.window.statusBar().showMessage(
+                f"Running. Saved to {os.path.join(drive, filename)}", 3000)
+            if self.repl_panel.is_connected:
+                # Give the drive a moment so the board reads the new file.
+                QTimer.singleShot(500, self.repl_panel.send_soft_reboot)
+        else:
+            QMessageBox.critical(self.window, "Save Failed",
+                                 f"Could not write to {drive}.\n\n"
+                                 "The drive may be read only (check boot.py for\n"
+                                 "storage.remount()) or the board is in safe mode.\n\n"
+                                 "Double tap reset or remove boot.py.")
+
+    def _board_cfg(self) -> dict:
+        b = self._load_config().get("board", {})
+        return b if isinstance(b, dict) else {}
+
+    def _save_board_cfg(self, **values):
+        from .app import _load_config, _save_config
+        cfg = _load_config()
+        board = cfg.get("board", {})
+        if not isinstance(board, dict):
+            board = {}
+
+        board.update(values)
+        cfg["board"] = board
+        _save_config(cfg)
+
+    def _list_ports(self):
+        try:
+            import serial.tools.list_ports
+            return [(p.device, p.description or "") for p in serial.tools.list_ports.comports()]
+        except Exception:
+            return []
+
+    def _ask_manual_port(self):
+        """Port picked by the user when there is no drive, or None."""
+        ports = self._list_ports()
+        if not ports:
+            QMessageBox.warning(self.window, "No Board",
+                                "No CIRCUITPY drive or serial port found.")
+            return None
+
+        dlg = QDialog(self.window)
+        dlg.setWindowTitle("No CIRCUITPY Drive")
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.addWidget(QLabel("No CIRCUITPY drive found.\n"
+                             "Pick a serial port to use the REPL and plotter."))
+        combo = QComboBox(dlg)
+        for dev, desc in ports:
+            combo.addItem(f"{dev}    {desc}" if desc and desc != dev else dev, dev)
+
+        want = self._board_cfg().get("manual_port")
+        if not want:
+            want = self.toolbar_manager.port_combo.currentText()
+
+        i = combo.findData(want)
+        if i >= 0:
+            combo.setCurrentIndex(i)
+
+        lay.addWidget(combo)
+        dont_ask = QCheckBox("Don't ask again", dlg)
+        lay.addWidget(dont_ask)
+        row = QHBoxLayout()
+        row.addStretch()
+        use = QPushButton("Use Port")
+        cancel = QPushButton("Cancel")
+        use.setDefault(True)
+        use.clicked.connect(dlg.accept)
+        cancel.clicked.connect(dlg.reject)
+        row.addWidget(use)
+        row.addWidget(cancel)
+        lay.addLayout(row)
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        port = combo.currentData()
+        never = dont_ask.isChecked()
+        dlg.deleteLater()
+        if not accepted:
+            if never:
+                self._save_board_cfg(ask_manual=False)
+
+            return None
+
+        if never:
+            self._save_board_cfg(manual_mode=True)
+            self.toolbar_manager.set_manual_checked(True)
+
+        return port
+
+    def _manual_ready(self) -> bool:
+        """True when a manual port is connected, asking for one if needed."""
+        if self._manual_port and self.repl_panel.is_connected:
+            return True
+
+        cfg = self._board_cfg()
+        if self.toolbar_manager.manual_checked():
+            port = self.toolbar_manager.port_combo.currentText() or cfg.get("manual_port")
+            if port:
+                return self._enter_manual(port)
+
+        if not cfg.get("ask_manual", True):
+            return False
+
+        port = self._ask_manual_port()
+        return bool(port) and self._enter_manual(port)
+
+    def _enter_manual(self, port: str) -> bool:
+        baud = int(self.toolbar_manager.baud_combo.currentText() or "115200")
+        same = self.repl_panel.is_connected and self.repl_panel._port == port
+        if not same and not self.repl_panel.connect(port, baud, no_reset=True):
+            QMessageBox.warning(self.window, "Manual Port", f"Could not open {port}.")
+            return False
+
+        self._manual_port = port
+        self.debugger_panel.set_repl(self.repl_panel)
+        self.debugger_panel.set_serial_project(self.current_project_directory)
+        self._update_repl_btn(connected=True)
+        self.toolbar_manager.select_port(port)
+        self._save_board_cfg(manual_port=port)
+        self._set_manual_status_ui()
+        return True
+
+    def _leave_manual(self):
+        if self._manual_port is None:
+            return
+
+        self._manual_port = None
+        self.debugger_panel.set_serial_project(None)
+        if self.repl_panel.raw_running:
+            self.repl_panel.stop_raw()
+
+        if not self._board_drive and self.repl_panel.is_connected:
+            self.repl_panel.disconnect()
+            self._update_repl_btn(connected=False)
+
+        self._repl_running = False
+        self._set_run_btn_state(running=False)
+        if not self._board_drive:
+            self._set_board_status_ui(BoardStatus.DISCONNECTED)
+
+    def _set_manual_status_ui(self):
+        self.board_dot.setStyleSheet(f"color: {CS_WARNING}; font-size: 10px;")
+        self.board_label.setText("Manual port (no drive)")
+        self.board_label.setStyleSheet(f"color: {CS_WARNING}; font-size: {ui_pt(9)};")
+        self.drive_label.setText("")
+        self.port_label.setText(f"  Port: {self._manual_port}")
+
+    def _restore_manual(self):
+        """Reconnect the remembered port when no drive showed up."""
+        try:
+            if self._board_drive or self._manual_port or not self.toolbar_manager.manual_checked():
+                return
+
+            port = self._board_cfg().get("manual_port")
+            if port and port in [d for d, _ in self._list_ports()]:
+                self._enter_manual(port)
+        except RuntimeError:
+            pass
+
+    def set_manual_mode(self, on: bool):
+        """The Manual tick in the toolbar."""
+        if not on:
+            self._save_board_cfg(manual_mode=False)
+            self._leave_manual()
+            return
+
+        if self._board_drive:
+            self.toolbar_manager.set_manual_checked(False)
+            self.window.statusBar().showMessage(
+                "A CIRCUITPY drive is connected, so Manual is not needed.", 4000)
+            return
+
+        port = self.toolbar_manager.port_combo.currentText()
+        if not port:
+            self.toolbar_manager.set_manual_checked(False)
+            self.window.statusBar().showMessage("Pick a port first.", 3000)
+            return
+
+        if self._enter_manual(port):
+            self._save_board_cfg(manual_mode=True)
+        else:
+            self.toolbar_manager.set_manual_checked(False)
+
+    def on_port_picked(self, port: str):
+        if self._manual_port and port and port != self._manual_port:
+            self._enter_manual(port)
+
+    def _run_manual(self):
+        """Run the current tab from memory on a board with no drive."""
+        code = self._get_current_editor_text()
+        if code is None:
+            return
+
+        idx = self.editor_tab_widget.currentIndex()
+        widget = self.editor_tab_widget.widget(idx) if idx >= 0 else None
+        has_file = widget is not None and getattr(widget, '_file_path', None)
+        if has_file and getattr(widget, '_modified', False):
+            self._saving_for_run = True
+            try:
+                self.on_save()
+            finally:
+                self._saving_for_run = False
+
+        self.bottom_panel.setVisible(True)
+        self._switch_bottom_tab(0)
+        if self.repl_panel.run_raw(code):
+            self._repl_running = True
+            self._set_run_btn_state(running=True)
+            self.window.statusBar().showMessage(
+                f"Running on {self._manual_port}. Nothing is saved to the board.", 4000)
+
+    def _board_target(self, path: str):
+        """Path on the board for a saved file, or None."""
+        proj = self.current_project_directory
+        if not proj or not path.lower().endswith(".py"):
+            return None
+
+        try:
+            rel = os.path.relpath(path, proj)
+        except ValueError:
+            return None
+
+        parts = rel.split(os.sep)
+        if parts[0] == os.pardir:
+            return None
+
+        if len(parts) == 1 or (len(parts) == 2 and parts[0] == "lib"):
+            return "/" + "/".join(parts)
+
+        return None
+
+    @staticmethod
+    def _board_write_script(target: str, code: str) -> str:
+        """Python run on the board to write one file."""
+        from .board_serial import files_script
+        return files_script({target: code})
+
+    def _save_to_board_serial(self, path: str, code: str):
+        """Write a saved file to a board with no drive, then restart it."""
+        target = self._board_target(path)
+        if target is None:
+            return
+
+        name = os.path.basename(path)
+
+        def done(out, err):
+            if out is None:
                 self.window.statusBar().showMessage(
-                    f"  Running - saved to {drive}{filename}", 3000)
-                if self.repl_panel.is_connected:
-                    self.repl_panel.send_soft_reboot()
+                    "Saved locally. The board did not answer.", 5000)
+                return
+
+            if "RV_SAVED" in out:
+                self._repl_running = False
+                self._set_run_btn_state(running=False)
+                self.repl_panel.send_soft_reboot()
+                self.window.statusBar().showMessage(f"Saved {name} to the board", 3000)
+                return
+
+            from .board_serial import error_line
+            last = error_line(err)
+            if "30" in last or "Read-only" in last:
+                msg = "Saved locally. Board storage is read only."
             else:
-                QMessageBox.critical(self.window, "Save Failed",
-                                     f"Could not write to {drive}.\n\n"
-                                     "Possible causes:\n"
-                                     "- Board filesystem is read-only (check boot.py\n"
-                                     "  for storage.remount() calls)\n"
-                                     "- Board is in safe mode\n\n"
-                                     "Try: double-tap reset, or remove boot.py.")
+                msg = f"Saved locally. Board said: {last}"
+
+            self.window.statusBar().showMessage(msg, 8000)
+            self.repl_panel._append_error(f"\n{msg}\n")
+
+        self.window.statusBar().showMessage(f"Saving {name} to the board", 3000)
+        self.repl_panel.run_raw(self._board_write_script(target, code), on_done=done)
+
+    def _on_raw_run_finished(self):
+        if self._manual_port:
+            self._repl_running = False
+            self._set_run_btn_state(running=False)
+
+    def save_permanently(self):
+        """Save the tab, then copy CIRCUITPY from RAM to the Baochip."""
+        from PySide6.QtCore import QTimer
+
+        if not getattr(self, "_is_baochip", False):
+            self.window.statusBar().showMessage(
+                "Save Permanently is for Baochip boards.", 4000)
+            return
+
+        if getattr(self, "_perm_save_busy", False):
+            return
+
+        if not self.repl_panel.is_connected:
+            QMessageBox.warning(self.window, "Not Connected",
+                                "Connect the REPL first, then save permanently.")
+            return
+
+        idx = self.editor_tab_widget.currentIndex()
+        widget = self.editor_tab_widget.widget(idx) if idx >= 0 else None
+        if widget is not None and getattr(widget, "_modified", False):
+            if not self.on_save():
+                return
+
+        self._perm_save_busy = True
+        self._perm_save_buf = ""
+        self._perm_was_running = bool(self._repl_running)
+        self.toolbar_manager.show_permanent_save_status("busy")
+        self.window.statusBar().showMessage("Saving to the chip. Do not unplug.", 0)
+
+        if not getattr(self, "_perm_save_hooked", False):
+            self.repl_panel.data_received.connect(self._on_perm_save_data)
+            self._perm_save_hooked = True
+
+        # Let the drive settle, stop the program, then ask the board to save.
+        def _stop():
+            self.repl_panel._write_bytes(b"\x03")
+
+        def _send():
+            self.repl_panel._write_bytes(
+                b"\r\nimport baochip; print('RVSAVE', baochip.save())\r\n")
+
+        QTimer.singleShot(1500, _stop)
+        QTimer.singleShot(2000, _send)
+        QTimer.singleShot(45000, self._perm_save_timeout)
+
+    def _on_perm_save_data(self, text: str):
+        if not getattr(self, "_perm_save_busy", False):
+            return
+
+        import re
+        self._perm_save_buf = (self._perm_save_buf + text)[-4000:]
+        m = re.search(r"RVSAVE (-?\d+)", self._perm_save_buf)
+        # Only the reply to the save command counts.
+        sent = self._perm_save_buf.rfind("baochip.save()")
+        reply = self._perm_save_buf[sent:] if sent >= 0 else ""
+        if m:
+            pages = int(m.group(1))
+            self._finish_perm_save(
+                True, f"Saved permanently. {pages} pages written."
+                if pages else "Already saved. Nothing to write.")
+        elif re.search(r"Traceback \(most recent call last\)|(ImportError|OSError|AttributeError)",
+                       reply):
+            self._finish_perm_save(
+                False, "Save Permanently failed. See the REPL for the error.")
+
+    def _perm_save_timeout(self):
+        if getattr(self, "_perm_save_busy", False):
+            self._finish_perm_save(
+                False, "Save Permanently failed. The board did not answer.")
+
+    def _finish_perm_save(self, ok: bool, message: str):
+        self._perm_save_busy = False
+        self.toolbar_manager.show_permanent_save_status("done" if ok else "error")
+        self.window.statusBar().showMessage(message, 8000)
+        if ok and getattr(self, "_perm_was_running", False) and self.repl_panel.is_connected:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(300, self.repl_panel.send_soft_reboot)
 
     def format_code(self):
         """Format current file with black."""
         code = self._get_current_editor_text()
         if code is None:
             return
+
         try:
             import black
             mode = black.Mode(line_length=79)
             formatted = black.format_str(code, mode=mode)
             idx = self.editor_tab_widget.currentIndex()
             widget = self.editor_tab_widget.widget(idx)
-            if hasattr(widget, 'set_text'):
-                widget.set_text(formatted)
+            if hasattr(widget, 'qpart') and widget.qpart.isReadOnly():
+                return
+
+            if formatted != code and hasattr(widget, 'qpart'):
+                # Edit in place so the change can be undone.
+                c = widget.qpart.textCursor()
+                c.beginEditBlock()
+                c.select(QTextCursor.SelectionType.Document)
+                c.insertText(formatted)
+                c.endEditBlock()
+
             self.window.statusBar().showMessage("Code formatted.", 2000)
         except ImportError:
             QMessageBox.warning(self.window, "Black not installed",
@@ -538,12 +956,8 @@ class CircuitStudioEditor(QWidget):
         except Exception as e:
             self.window.statusBar().showMessage(f"Format error: {e}", 4000)
 
-    def stop_board(self):
-        """Legacy stop - now handled by run_on_board toggle."""
-        self.run_on_board()
-
     def _set_run_btn_state(self, running: bool):
-        """Update run button appearance: purple bg when at REPL (stopped), normal when running."""
+        """Show whether the board is running or at the REPL."""
         btn = self.toolbar_manager.run_action
         w = self.toolbar_manager.toolbar.widgetForAction(btn)
         if running:
@@ -557,9 +971,6 @@ class CircuitStudioEditor(QWidget):
             if w:
                 w.setStyleSheet("background: #6c3fc4; border-radius: 4px; padding: 2px 4px;")
 
-    # ------------------------------------------------------------------ #
-    # ------------------------------------------------------------------ #
-
     def _build_debug_bar(self):
         """Inline debug controls, shown during a debug session."""
         _IDE_ROOT = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
@@ -569,11 +980,13 @@ class CircuitStudioEditor(QWidget):
                 p = os.path.join(_IDE_ROOT, "icons", name.replace(".png", ext))
                 if os.path.exists(p):
                     return QIcon(p)
+
             return QIcon()
 
         bar = QWidget(self)
         bar.setFixedHeight(36)
-        bar.setStyleSheet(f"background: {CS_BG_TOOLBAR}; border-bottom: 1px solid {CS_ACCENT_SOFT};")
+        bar.setStyleSheet(
+            f"background: {CS_BG_TOOLBAR}; border-bottom: 1px solid {CS_ACCENT_SOFT};")
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(8, 3, 8, 3)
         layout.setSpacing(5)
@@ -605,14 +1018,12 @@ class CircuitStudioEditor(QWidget):
             btn.clicked.connect(handler)
             layout.addWidget(btn)
 
-        # File:line indicator
         self._dbg_line_label = QLabel("")
         self._dbg_line_label.setStyleSheet(
             f"color: {CS_TEXT_MUTED}; font-size: 10px; padding: 0 8px;"
         )
         layout.addWidget(self._dbg_line_label)
 
-        # Watch values display
         self._dbg_watches_label = QLabel("")
         self._dbg_watches_label.setStyleSheet(
             f"color: {CS_SUCCESS}; font-size: 10px; padding: 0 4px;"
@@ -635,10 +1046,10 @@ class CircuitStudioEditor(QWidget):
         return bar
 
     def start_cp_debugging(self):
-        """Start a CircuitPython debug session. Shows the inline debug bar
-        and delegates to the debugger panel for instrumentation."""
-        # Kick the debugger panel's start flow (handles drive/REPL checks,
-        # instrumentation, and serial start sequence).
+        if not self._board_drive and not self._manual_port:
+            if not self._manual_ready():
+                return
+
         self._debug_bar.setVisible(True)
         self.debugger_panel._on_start_clicked()
         if self.debugger_panel._debugger_running:
@@ -648,28 +1059,32 @@ class CircuitStudioEditor(QWidget):
                 f"color: {CS_ACCENT}; font-weight: bold; padding-right: 8px;"
             )
             self.repl_panel._debug_mode = True
+        else:
+            self._debug_bar.setVisible(False)
 
     def _cp_dbg_run(self):
         """Continue with visual line tracking (CW)."""
         if not self._dbg_active():
             return
+
         self.debugger_panel._on_continue_log()
 
     def _cp_dbg_step(self):
         """Step one line."""
         if not self._dbg_active():
             return
+
         self.debugger_panel._on_step()
 
     def _dbg_active(self) -> bool:
-        """True while a session is live and accepting signals. Sending [S] to
-        a bare REPL raises NameError on the board, so every control checks
-        first. A start handshake in flight is not yet accepting signals."""
+        """True while a session is running and accepting step commands."""
         panel = self.debugger_panel
         if panel._pending_start is not None:
             return False
+
         if panel._debugger_running:
             return True
+
         self._teardown_debug_ui()
         return False
 
@@ -686,8 +1101,6 @@ class CircuitStudioEditor(QWidget):
         self._teardown_debug_ui()
 
     def _show_debug_status(self, text: str, color: str):
-        """Mirror the debugger's status onto the inline bar, which is the only
-        place the user can see it."""
         try:
             self._dbg_status_label.setText(text)
             self._dbg_status_label.setStyleSheet(
@@ -696,8 +1109,7 @@ class CircuitStudioEditor(QWidget):
             pass
 
     def _teardown_debug_ui(self):
-        """Return the UI to its normal state. Shared by the Stop button and
-        by the program ending on its own."""
+        """Reset the UI after a session stops or ends."""
         self._debug_bar.setVisible(False)
         self._clear_all_debug_highlights()
         self.clear_error_highlights()
@@ -708,9 +1120,9 @@ class CircuitStudioEditor(QWidget):
         """Highlight the executing line in the editor tab."""
         if not filename or not line_number:
             return
+
         target_base = os.path.basename(filename)
 
-        # Find the open tab whose file matches by basename.
         match_widget = None
         for i in range(self.editor_tab_widget.count()):
             w = self.editor_tab_widget.widget(i)
@@ -720,7 +1132,6 @@ class CircuitStudioEditor(QWidget):
                 self.editor_tab_widget.setCurrentIndex(i)
                 break
 
-        # If not open, try to open it from the board drive.
         if match_widget is None and self._board_drive:
             path = os.path.join(self._board_drive, filename)
             if os.path.isfile(path):
@@ -734,17 +1145,13 @@ class CircuitStudioEditor(QWidget):
         block = qpart.document().findBlockByNumber(max(0, line_number - 1))
         if not block.isValid():
             return
+
         cursor = qpart.textCursor()
         cursor.setPosition(block.position())
         qpart.setTextCursor(cursor)
         qpart.ensureCursorVisible()
 
-        # Paint a highlight bar on the stopped line using qutepart's
-        # setExtraSelections (takes (absolutePosition, length) tuples).
-        # Go through the editor wrapper so this selection lives alongside the
-        # word and error highlights instead of replacing them. Writing
-        # qpart.setExtraSelections directly meant the next click erased the
-        # executing-line bar mid-halt.
+        # Through the editor so it works with the other highlights.
         try:
             match_widget.set_debug_line(line_number)
             self._debug_highlight_editor = match_widget
@@ -759,12 +1166,14 @@ class CircuitStudioEditor(QWidget):
                 ed.set_debug_line(None)
             except Exception:
                 pass
+
             self._debug_highlight_editor = None
 
     def update_debug_info(self, filename: str, line_num: int, watches: dict):
-        """Update the inline debug bar with current file:line and watch values."""
+        """Update the debug bar with the current line and watch values."""
         if hasattr(self, '_dbg_line_label'):
             self._dbg_line_label.setText(f"{filename}:{line_num}")
+
         if hasattr(self, '_dbg_watches_label') and watches:
             parts = [f"{k} = {v}" for k, v in watches.items()]
             self._dbg_watches_label.setText("  |  ".join(parts))
@@ -772,9 +1181,11 @@ class CircuitStudioEditor(QWidget):
             self._dbg_watches_label.setText("")
 
     def _on_repl_tab_clicked(self):
-        """REPL tab button: switch to REPL and give it keyboard focus so keys
-        (including Ctrl+C) are routed to the board."""
         self._switch_bottom_tab(0)
+        if not self.repl_panel.is_connected:
+            self.toggle_serial()
+            self._update_repl_btn(connected=self.repl_panel.is_connected)
+
         self.repl_panel.setFocus()
 
     def _on_debug_tab_clicked(self):
@@ -782,27 +1193,35 @@ class CircuitStudioEditor(QWidget):
         self.debugger_panel.set_repl(self.repl_panel)
         if self._board_drive:
             self.debugger_panel.set_drive(self._board_drive)
+
         visible = self._debug_side_panel.isVisible()
         self._debug_side_panel.setVisible(not visible)
         if not visible:
             self.central_splitter.setSizes([220, 600, 350])
 
     def _on_camera_tab_clicked(self):
-        """Camera tab button: show the live camera panel."""
+        """Show the live camera panel."""
         self.bottom_panel.setVisible(True)
         self._switch_bottom_tab(2)
 
     def _on_repl_clear(self):
         """Clear the REPL output."""
         self.repl_panel.clear_output()
-        self._switch_bottom_tab(0)  # make sure REPL tab is visible
+        self._switch_bottom_tab(0)
 
     def _switch_bottom_tab(self, index: int):
         """Switch the bottom stack to a tab index and update button styles."""
         self.bottom_stack.setCurrentIndex(index)
-        _active   = f"QPushButton {{ background: {CS_ACCENT}; color: #fff; border: none; padding: 4px 14px; border-radius: 3px; font-weight: bold; }}"
-        _inactive = f"QPushButton {{ background: transparent; color: #aaa; border: none; padding: 4px 14px; border-radius: 3px; }} QPushButton:hover {{ background: #2a2a4a; color: #fff; }}"
-        self.repl_tab_btn.setStyleSheet(_active   if index == 0 else _inactive)
+        _active = (
+            f"QPushButton {{ background: {CS_ACCENT}; color: #fff; border: none; "
+            "padding: 4px 14px; border-radius: 3px; font-weight: bold; }"
+        )
+        _inactive = (
+            "QPushButton { background: transparent; color: #aaa; border: none; "
+            "padding: 4px 14px; border-radius: 3px; } "
+            "QPushButton:hover { background: #2a2a4a; color: #fff; }"
+        )
+        self.repl_tab_btn.setStyleSheet(_active if index == 0 else _inactive)
         self.plotter_tab_btn.setStyleSheet(_active if index == 1 else _inactive)
         self.camera_tab_btn.setStyleSheet(_active if index == 2 else _inactive)
 
@@ -816,12 +1235,18 @@ class CircuitStudioEditor(QWidget):
             self.repl_tab_btn.setToolTip("Click to connect REPL")
 
     def toggle_serial(self):
-        """Toolbar REPL button: show panel and connect if not connected, else just show."""
+        """Show the REPL panel and connect if needed."""
         self.bottom_panel.setVisible(True)
         self._switch_bottom_tab(0)
+        if self.repl_panel.is_connected:
+            return
+
+        if not self._board_drive and self._manual_ready():
+            return
+
         port = self.toolbar_manager.port_combo.currentText()
         baud = int(self.toolbar_manager.baud_combo.currentText() or "115200")
-        if port and not self.repl_panel.is_connected:
+        if port and (self._board_drive or not self._board_cfg().get("ask_manual", True)):
             self.repl_panel.connect(port, baud)
 
     def toggle_repl(self):
@@ -830,8 +1255,14 @@ class CircuitStudioEditor(QWidget):
 
     def toggle_plotter(self):
         """Toggle plotter tab."""
-        self._switch_bottom_tab(1)
-        self.bottom_panel.setVisible(not self.bottom_panel.isVisible())
+        if self.bottom_panel.isVisible() and self.bottom_stack.currentIndex() == 1:
+            self.bottom_panel.setVisible(False)
+        else:
+            if not self._board_drive and not self.repl_panel.is_connected:
+                self._manual_ready()
+
+            self._switch_bottom_tab(1)
+            self.bottom_panel.setVisible(True)
 
     def show_library_manager(self):
         """Open library manager dialog."""
@@ -840,18 +1271,20 @@ class CircuitStudioEditor(QWidget):
         cp_version = getattr(self, '_cp_version', '9')
         if hasattr(self, '_board_name') and self._board_name:
             self.window.statusBar().showMessage(
-                f"Library Manager - targeting CircuitPython {cp_version} bundle", 4000
+                f"Library Manager: CircuitPython {cp_version} bundle", 4000
             )
+
         dlg = LibraryManagerDialog(
             drive,
             cp_version=cp_version,
             project_dir=getattr(self, "current_project_directory", None),
             parent=self.window,
         )
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dlg.exec()
 
     def _build_plotter_panel(self):
-        """Real-time pyqtgraph serial plotter."""
+        """Serial plotter panel."""
         self._serial_plotter = SerialPlotter()
         return self._serial_plotter
 
@@ -883,97 +1316,92 @@ class CircuitStudioEditor(QWidget):
         ))
         if not matches:
             return
+
         last_tb = text.rfind('Traceback (most recent call last)')
         if last_tb == -1:
             return
+
         matches = [m for m in matches if m.start() > last_tb]
         if not matches:
             return
-        # Prefer the deepest frame that belongs to a file the user can see.
-        # Frames from the instrumented copies carry line numbers that do not
-        # correspond to anything in the original source, and <stdin> is the
-        # REPL itself.
+
+        # Use the deepest frame from a real file.
         frame = None
         for m in reversed(matches):
             name = os.path.basename(m.group(1))
             if name.startswith('ide_debug_') or name.startswith('<'):
                 continue
+
             if name in ('code.py', 'main.py'):
                 frame = (name, int(m.group(2)))
                 break
+
         if frame is None:
             return
 
-        # The rolling buffer keeps the last 2 KB of serial, and this runs on
-        # every chunk, so without this the same traceback is re-applied on
-        # every byte the board sends and the red line can never be cleared.
-        # The signature is the frame alone: anything derived from the buffer
-        # text keeps changing as more output arrives.
+        # The buffer is rescanned on every chunk, so apply each traceback once.
         if frame == getattr(self, '_last_traceback', None):
             return
+
         self._last_traceback = frame
 
         self._highlight_editor_line(*frame)
 
     def _highlight_editor_line(self, filename: str, line_num: int):
-        """Find the open tab matching filename and highlight line_num.
-        If the file isn't open yet, open it first."""
         for i in range(self.editor_tab_widget.count()):
             widget = self.editor_tab_widget.widget(i)
             fp = getattr(widget, '_file_path', None) or getattr(widget, 'current_file', None)
             if fp and os.path.basename(fp) == filename:
                 if hasattr(widget, 'highlight_error_line'):
-                    # A stale or mismatched traceback can name a line past the
-                    # end of the file. Painting it would put the marker on an
-                    # arbitrary line.
-                    # Drop any previous mark first, so a rejected line does
-                    # not leave the old one painted.
                     try:
                         widget.clear_error_highlight()
                         if line_num > widget.qpart.document().blockCount():
                             return
                     except Exception:
                         pass
+
                     self.editor_tab_widget.setCurrentIndex(i)
                     widget.highlight_error_line(line_num)
+
                 return
+
         if self._board_drive:
             path = os.path.join(self._board_drive, filename)
             if os.path.isfile(path):
                 self._open_file(path)
                 for i in range(self.editor_tab_widget.count()):
                     widget = self.editor_tab_widget.widget(i)
-                    fp = getattr(widget, '_file_path', None) or getattr(widget, 'current_file', None)
+                    fp = getattr(widget, '_file_path', None)
+                    if not fp:
+                        fp = getattr(widget, 'current_file', None)
+
                     if fp and os.path.basename(fp) == filename:
                         if hasattr(widget, 'highlight_error_line'):
                             widget.highlight_error_line(line_num)
+
                         return
 
     def _get_current_editor_text(self):
         idx = self.editor_tab_widget.currentIndex()
         if idx < 0:
             return None
+
         widget = self.editor_tab_widget.widget(idx)
         if hasattr(widget, 'qpart'):
             return widget.qpart.toPlainText()
+
         if hasattr(widget, 'toPlainText'):
             return widget.toPlainText()
+
         return None
 
     def _check_missing_libraries(self, silent_if_none=True, saved_path=None):
-        """
-        Auto-detect: scan the current code for imports that aren't on the board
-        and offer to install them in one click, without opening the Library
-        Manager. Uses the already-downloaded bundle cache; if the bundle hasn't
-        been downloaded yet, this quietly does nothing.
-        """
+        """Offer to install libraries the code needs that the board lacks."""
         from . import bundle_logic as bl
         from . import library_manager as lm
 
         drive = getattr(self, "_board_drive", None)
 
-        # If we know the saved file's path, only proceed when it's actually on
-        # the board. Normalise so D:\, D:, d:\ all compare equal on Windows.
         if saved_path and drive:
             try:
                 np = os.path.normcase(os.path.abspath(saved_path))
@@ -985,6 +1413,7 @@ class CircuitStudioEditor(QWidget):
 
         if not drive:
             return
+
         lib_dir = os.path.join(drive, "lib")
 
         code = self._get_current_editor_text()
@@ -994,7 +1423,8 @@ class CircuitStudioEditor(QWidget):
         cp_major = getattr(self, "_cp_major", "9") or "9"
         cached = lm.load_cached_bundle(cp_major)
         if not cached:
-            return  # bundle not downloaded yet; nothing to check against
+            return
+
         zip_path, index, manifest = cached
 
         missing = bl.find_missing_libraries(code, lib_dir, index, manifest)
@@ -1003,15 +1433,15 @@ class CircuitStudioEditor(QWidget):
                 self.window.statusBar().showMessage(
                     "All imported libraries are present on the board.", 3000
                 )
+
             return
 
-        # Don't nag about the exact same set twice in a row.
         sig = tuple(missing)
         if getattr(self, "_last_missing_sig", None) == sig:
             return
+
         self._last_missing_sig = sig
 
-        # Expand to include dependencies for an accurate count/preview.
         targets = bl.resolve_dependencies(manifest, missing) if manifest else missing
         deps_only = [t for t in targets if t not in missing]
 
@@ -1020,6 +1450,7 @@ class CircuitStudioEditor(QWidget):
                  f"{'y' if len(missing) == 1 else 'ies'} not on the board:\n\n  {names}"
         if deps_only:
             detail += "\n\nDependencies that will come along:\n  " + ", ".join(deps_only)
+
         detail += "\n\nInstall now?"
 
         reply = QMessageBox.question(
@@ -1029,10 +1460,7 @@ class CircuitStudioEditor(QWidget):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        # Installing unzips files and writes them to the USB drive, which can
-        # take a noticeable moment for packages or a slow board. Do it on a
-        # worker thread so the IDE stays responsive, then hand results back via
-        # a queued signal (a QTimer started from a worker thread won't fire).
+        # Unzipping to a slow board takes a while, so install off the UI thread.
         self.window.statusBar().showMessage("Installing libraries…", 0)
 
         def _worker():
@@ -1043,15 +1471,13 @@ class CircuitStudioEditor(QWidget):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_autoinstall_done(self, installed, skipped):
-        """Runs on the UI thread after a background auto-install finishes."""
+        """Runs on the UI thread after a background install finishes."""
         if installed:
-            self._last_missing_sig = None  # they're present now; allow future checks
+            self._last_missing_sig = None
             self.window.statusBar().showMessage(
                 f"Installed {len(installed)} librar"
-                f"{'y' if len(installed) == 1 else 'ies'} to the board - reloading…", 4000
+                f"{'y' if len(installed) == 1 else 'ies'} to the board, reloading…", 4000
             )
-            # The previous run failed on a missing import; that error is now
-            # resolved, so clear the stale red highlight and reboot to re-run.
             try:
                 self._traceback_buf = ''
                 for i in range(self.editor_tab_widget.count()):
@@ -1060,41 +1486,57 @@ class CircuitStudioEditor(QWidget):
                         w.clear_error_highlight()
             except Exception:
                 pass
+
             try:
                 if getattr(self.repl_panel, "is_connected", False):
-                    # Ctrl+D only reloads from the REPL prompt. If code is
-                    # running (e.g. a while True loop), interrupt first with
-                    # Ctrl+C, then reboot after the board reaches the prompt.
+                    # Ctrl+D only reloads from the prompt, so interrupt first.
                     self.repl_panel.send_interrupt()
                     QTimer.singleShot(300, self.repl_panel.send_soft_reboot)
             except Exception:
                 pass
+
         if skipped:
             self.window.statusBar().showMessage(
                 f"Could not install: {', '.join(skipped)}", 5000
             )
 
     def _connect_editor_signals(self, editor: "EditorWidget", idx_getter):
-        """Wire up modified-flag and dirty-tab-title for an editor."""
+        """Track the modified state and tab title of an editor."""
         def on_modified():
             if not editor._modified:
                 return
+
             for i in range(self.editor_tab_widget.count()):
                 if self.editor_tab_widget.widget(i) is editor:
                     title = self.editor_tab_widget.tabText(i)
                     if not title.endswith(" *"):
                         self.editor_tab_widget.setTabText(i, title + " *")
+
                     break
+
         editor.qpart.textChanged.connect(on_modified)
+
+        def on_autosaved():
+            for i in range(self.editor_tab_widget.count()):
+                if self.editor_tab_widget.widget(i) is editor:
+                    title = self.editor_tab_widget.tabText(i)
+                    if title.endswith(" *"):
+                        self.editor_tab_widget.setTabText(i, title[:-2])
+
+                    break
+
+        if hasattr(editor, "autosaved"):
+            editor.autosaved.connect(on_autosaved)
 
     def add_new_tab(self):
         editor = EditorWidget()
         editor.qpart.setPlainText("# New file\n")
-        editor._modified = False  # reset after setPlainText
+        editor._modified = False
         try:
             editor.qpart.detectSyntax(language='Python')
         except Exception:
             pass
+
         idx = self.editor_tab_widget.addTab(editor, "untitled.py")
         self.editor_tab_widget.setCurrentIndex(idx)
         self._connect_editor_signals(editor, lambda: idx)
@@ -1102,14 +1544,11 @@ class CircuitStudioEditor(QWidget):
         return editor
 
     def on_save(self) -> bool:
-        """Save current tab. Returns True only if the file was actually written.
-
-        close_tab and the app exit handler rely on the return value: a
-        cancelled Save As must not let the tab close and lose the work.
-        """
+        """Save the current tab. Returns True only if the file was written."""
         idx = self.editor_tab_widget.currentIndex()
         if idx < 0:
             return False
+
         widget    = self.editor_tab_widget.widget(idx)
         code      = self._get_current_editor_text()
         if code is None:
@@ -1124,37 +1563,98 @@ class CircuitStudioEditor(QWidget):
         if not current_path:
             return self.on_save_as()
 
+        if not self.confirm_save_over_disk(widget):
+            return False
+
         try:
             self.toolbar_manager.show_saving_in_progress()
             safe_write(current_path, code)
+            widget._disk_stamp = disk_stamp(current_path)
             widget._file_path = current_path
             widget.current_file = current_path
             widget._modified = False
             if hasattr(widget, 'clear_error_highlight'):
                 widget.clear_error_highlight()
+
             self._traceback_buf = ''
             self.editor_tab_widget.setTabText(idx, os.path.basename(current_path))
             self.window.statusBar().showMessage(f"Saved: {current_path}", 2000)
             self.toolbar_manager.show_save_status(True)
 
-            if drive and current_path.startswith(drive):
-                self.window.statusBar().showMessage(
-                    f"✓ Saved to board - reloading…", 3000
-                )
-            # Auto-detect runs after every save; it decides internally whether
-            # this file lives on the board before doing anything.
-            QTimer.singleShot(400, lambda p=current_path: self._check_missing_libraries(saved_path=p))
+            if drive and _is_under(current_path, drive):
+                self.window.statusBar().showMessage("Saved to board, reloading", 3000)
+            elif auto_save and drive:
+                self._mirror_to_board(current_path, code, drive)
+            elif (auto_save and not drive and self._manual_port
+                    and self.repl_panel.is_connected and not self._saving_for_run):
+                self._save_to_board_serial(current_path, code)
+
+            QTimer.singleShot(
+                400, lambda p=current_path: self._check_missing_libraries(saved_path=p))
             return True
         except Exception as e:
             self.toolbar_manager.show_save_status(False)
             QMessageBox.critical(self.window, "Save Error", str(e))
             return False
 
+    _ENTRY_ORDER = ("code.txt", "code.py", "main.txt", "main.py")
+
+    def _entry_runs(self, drive, filename) -> bool:
+        """Confirm when an earlier entry file on the board would run instead."""
+        if filename not in self._ENTRY_ORDER:
+            return True
+
+        earlier = self._ENTRY_ORDER[:self._ENTRY_ORDER.index(filename)]
+        shadow = next((n for n in earlier if os.path.exists(os.path.join(drive, n))), None)
+        if not shadow:
+            return True
+
+        reply = QMessageBox.question(
+            self.window, f"{filename} Will Not Run",
+            f"The board has {shadow}, which runs before {filename}.\n\n"
+            f"Write {filename} anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _mirror_to_board(self, path, code, drive):
+        """Copy a saved file in the project root or lib/ to the board."""
+        proj = self.current_project_directory
+        if not proj or not path.lower().endswith(".py"):
+            return
+
+        if self.debugger_panel._debugger_running:
+            return
+
+        try:
+            rel = os.path.relpath(path, proj)
+        except ValueError:
+            return
+
+        parts = rel.split(os.sep)
+        in_lib = len(parts) == 2 and parts[0] == "lib"
+        if parts[0] == os.pardir or not (len(parts) == 1 or in_lib):
+            return
+
+        if len(parts) == 1 and not self._entry_runs(drive, rel):
+            return
+
+        dest = os.path.join(drive, rel)
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            safe_write(dest, code)
+            self.note_file_written(dest)
+            self.window.statusBar().showMessage(f"Saved to {path} and the board", 3000)
+        except OSError:
+            self.window.statusBar().showMessage(
+                "Saved locally. Could not write to the board.", 5000)
+
     def on_save_as(self) -> bool:
         """Returns True only if a path was chosen and the write succeeded."""
         idx = self.editor_tab_widget.currentIndex()
         if idx < 0:
             return False
+
         widget = self.editor_tab_widget.widget(idx)
         code   = self._get_current_editor_text()
         if code is None:
@@ -1165,17 +1665,35 @@ class CircuitStudioEditor(QWidget):
             self.window, "Save As", start_dir, "Python Files (*.py);;All Files (*)"
         )
         if path:
+            for i in range(self.editor_tab_widget.count()):
+                other = self.editor_tab_widget.widget(i)
+                fp = getattr(other, 'current_file', None)
+                if other is not widget and fp and _is_under(fp, path) and _is_under(path, fp):
+                    QMessageBox.warning(
+                        self.window, "Save As",
+                        f"{os.path.basename(path)} is open in another tab. Close that tab first.")
+                    return False
+
             try:
                 safe_write(path, code)
                 widget._file_path = path
                 widget.current_file = path
+                widget._disk_stamp = disk_stamp(path)
                 widget._modified = False
                 self.editor_tab_widget.setTabText(idx, os.path.basename(path))
                 self.window.statusBar().showMessage(f"Saved: {path}", 2000)
 
                 save_dir = os.path.dirname(path)
-                if save_dir != self.current_project_directory:
+                np = os.path.normcase(os.path.abspath(path))
+                proj = self.current_project_directory
+                inside_proj = bool(proj) and np.startswith(
+                    os.path.normcase(os.path.abspath(proj)) + os.sep)
+                on_board = bool(self._board_drive) and np.startswith(
+                    os.path.normcase(os.path.abspath(self._board_drive)) + os.sep)
+                # Saving into lib or onto the board keeps the project.
+                if not inside_proj and not on_board:
                     self._open_project(save_dir)
+
                 src_idx   = self.fileSystemModel.index(path)
                 proxy_idx = self.proxyModel.mapFromSource(src_idx)
                 self.fileView.scrollTo(proxy_idx)
@@ -1185,18 +1703,15 @@ class CircuitStudioEditor(QWidget):
             except Exception as e:
                 QMessageBox.critical(self.window, "Save Error", str(e))
                 return False
+
         return False
 
     def _repoint_gutter(self, widget, new_path: str):
-        """Re-register a tab's gutter under its new filename.
-
-        install_gutter captures the filename for the life of the tab, so a
-        tab created as untitled.py kept reporting breakpoints under that name
-        after Save As and they never matched a file on the drive.
-        """
+        """Register a tab's gutter under its new path after Save As."""
         qpart = getattr(widget, 'qpart', None)
         if qpart is None:
             return
+
         try:
             marks = set()
             mark_area = qpart._margins[1]
@@ -1204,11 +1719,14 @@ class CircuitStudioEditor(QWidget):
             while block.isValid():
                 if mark_area.getBlockValue(block):
                     marks.add(block.blockNumber())
+
                 block = block.next()
+
             self.debugger_panel.uninstall_gutter(qpart)
             self.debugger_panel.install_gutter(qpart, new_path)
             for n in marks:
                 mark_area.setBlockValue(qpart.document().findBlockByNumber(n), 1)
+
             mark_area.update()
         except Exception:
             pass
@@ -1226,26 +1744,91 @@ class CircuitStudioEditor(QWidget):
             )
             if reply == QMessageBox.StandardButton.Cancel:
                 return
+
             if reply == QMessageBox.StandardButton.Save:
                 self.editor_tab_widget.setCurrentIndex(idx)
                 if not self.on_save():
-                    return   # Save As cancelled or write failed; keep the tab
+                    return
+
+        closed_path = getattr(widget, 'current_file', None)
+        if closed_path:
+            if closed_path in self._closed_files:
+                self._closed_files.remove(closed_path)
+
+            self._closed_files.append(closed_path)
+            del self._closed_files[:-20]
+
         if widget and hasattr(widget, 'qpart'):
             self.debugger_panel.uninstall_gutter(widget.qpart)
             try:
                 widget.qpart.terminate()
             except Exception:
                 pass
+
         self.editor_tab_widget.removeTab(idx)
-        # removeTab does not destroy the widget. Without this, every closed tab
-        # leaks an EditorWidget whose autosave QTimer keeps firing forever.
+        # removeTab does not delete the widget.
         if widget is not None:
             try:
                 if hasattr(widget, 'autosave_timer'):
                     widget.autosave_timer.stop()
             except Exception:
                 pass
+
             widget.deleteLater()
+
+    def reopen_closed_tab(self):
+        while self._closed_files:
+            path = self._closed_files.pop()
+            if os.path.isfile(path):
+                self._open_file(path)
+                return
+
+    def on_open(self):
+        start_dir = self.current_project_directory or self._board_drive or ""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self.window, "Open File", start_dir, "Python Files (*.py);;All Files (*)")
+        for path in paths:
+            self._open_file(path)
+
+    def goto_line_dialog(self):
+        w = self.editor_tab_widget.currentWidget()
+        if w is None or not hasattr(w, "qpart"):
+            return
+
+        total = w.qpart.document().blockCount()
+        current = w.qpart.textCursor().blockNumber() + 1
+        line, ok = QInputDialog.getInt(
+            self.window, "Go to Line", f"Line (1 to {total}):", current, 1, total)
+        if not ok:
+            return
+
+        w.qpart.setTextCursor(QTextCursor(w.qpart.document().findBlockByNumber(line - 1)))
+        w.qpart.centerCursor()
+        w.qpart.setFocus()
+
+    def show_shortcuts(self):
+        from .shortcuts import show_shortcuts
+        show_shortcuts(self)
+
+    def _clear_dirty_indicator(self, widget):
+        widget._modified = False
+        i = self.editor_tab_widget.indexOf(widget)
+        if i >= 0:
+            self.editor_tab_widget.setTabText(i, _strip_dirty(self.editor_tab_widget.tabText(i)))
+
+    def _toggle_editor_setting(self, key):
+        from .app import _load_config, _save_config
+        cfg = _load_config()
+        editor = cfg.setdefault("editor", {})
+        editor[key] = not bool(editor.get(key, False))
+        _save_config(cfg)
+        self.apply_editor_settings(cfg)
+
+    def toggle_word_wrap(self):
+        self._toggle_editor_setting("word_wrap")
+
+    def toggle_whitespace(self):
+        self._toggle_editor_setting("show_whitespace")
 
     def open_file_from_tree(self, index):
         source_idx = self.proxyModel.mapToSource(index)
@@ -1254,19 +1837,40 @@ class CircuitStudioEditor(QWidget):
             self._open_file(path)
 
     def _open_untitled_tab(self, content: str, title: str = "Untitled"):
-        """Open a new editor tab with the given content (no file on disk).
-        Used by snippets to show complete samples in their own tab."""
+        """Open content in a new tab with no file behind it."""
         editor = EditorWidget()
         editor.qpart.setPlainText(content)
         try:
             editor.qpart.detectSyntax(language='Python')
         except Exception:
             pass
+
         editor._file_path = None
         editor.current_file = None
         editor._modified = False
         idx = self.editor_tab_widget.addTab(editor, title)
         self.editor_tab_widget.setCurrentIndex(idx)
+        self._connect_editor_signals(editor, lambda: idx)
+
+    LARGE_FILE_BYTES = 8 * 1024 * 1024
+
+    def _ok_to_open_large(self, path: str) -> bool:
+        """Ask before loading a very large file, which can hold the editor up."""
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return True
+
+        if size <= self.LARGE_FILE_BYTES:
+            return True
+
+        reply = QMessageBox.question(
+            self.window, "Large File",
+            f"{os.path.basename(path)} is {size // (1024 * 1024)} MB. "
+            "Opening it can make the editor slow.\n\nOpen it anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return reply == QMessageBox.StandardButton.Yes
 
     def _open_file(self, path: str):
         norm_path = os.path.normcase(os.path.abspath(path))
@@ -1277,24 +1881,29 @@ class CircuitStudioEditor(QWidget):
             if fp:
                 try:
                     if os.path.normcase(os.path.abspath(fp)) == norm_path:
-                        # Only re-read from disk when there is nothing to lose.
-                        # Reloading unconditionally silently reverted a tab the
-                        # user had unsaved edits in.
-                        if hasattr(w, 'openFile') and not getattr(w, '_modified', False):
-                            w.openFile(path)
                         self.editor_tab_widget.setCurrentIndex(i)
+                        if hasattr(w, 'disk_changed'):
+                            self._file_watch.check(w)
+
                         return
                 except Exception:
                     pass
 
+        if not self._ok_to_open_large(path):
+            return
+
         editor = EditorWidget()
-        editor.openFile(path)
-        editor._modified = False  # fresh from disk
+        if not editor.openFile(path):
+            editor.deleteLater()
+            return
+
+        editor._modified = False
         if path.lower().endswith('.py') and not editor.qpart.language():
             try:
                 editor.qpart.detectSyntax(language='Python')
             except Exception:
                 pass
+
         editor._file_path   = path
         editor.current_file = path
         idx = self.editor_tab_widget.addTab(editor, basename)
@@ -1303,22 +1912,86 @@ class CircuitStudioEditor(QWidget):
         if path.lower().endswith('.py'):
             self.debugger_panel.install_gutter(editor.qpart, path)
 
+    def _build_tree_actions(self):
+        """Explorer actions, active only while the tree has focus."""
+        def act(text, keys, slot):
+            a = QAction(text, self.fileView)
+            a.setShortcuts([QKeySequence(k) for k in keys])
+            a.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+            a.triggered.connect(slot)
+            self.fileView.addAction(a)
+            return a
+
+        self._tree_cut_act    = act("Cut", ["Ctrl+X"], lambda: self._tree_copy(cut=True))
+        self._tree_copy_act   = act("Copy", ["Ctrl+C"], lambda: self._tree_copy(cut=False))
+        self._tree_paste_act  = act("Paste", ["Ctrl+V"], lambda: self._tree_paste())
+        self._tree_rename_act = act("Rename…", ["F2"], self._tree_rename_selected)
+        self._tree_delete_act = act("Delete", ["Del"], self._tree_delete_selected)
+
+    def _tree_path(self, proxy_index) -> str:
+        return self.fileSystemModel.filePath(self.proxyModel.mapToSource(proxy_index))
+
+    def _tree_selected_paths(self):
+        """Selected paths, leaving out any inside another selected folder."""
+        paths = []
+        for idx in self.fileView.selectionModel().selectedRows(0):
+            p = self._tree_path(idx)
+            if p and p not in paths:
+                paths.append(os.path.normpath(p))
+
+        if not paths:
+            cur = self.fileView.currentIndex()
+            if cur.isValid():
+                paths.append(os.path.normpath(self._tree_path(cur)))
+
+        return [p for p in paths
+                if not any(o != p and _is_under(p, o) for o in paths)]
+
+    def _tree_default_dir(self) -> str:
+        """Folder used when nothing in the tree is picked."""
+        proj = self.current_project_directory
+        if proj and os.path.isdir(proj):
+            return proj
+
+        return self.fileSystemModel.rootPath()
+
+    def _tree_target_dir(self, path) -> str:
+        if not path:
+            return self._tree_default_dir()
+
+        return path if os.path.isdir(path) else os.path.dirname(path)
+
+    def _is_project_root(self, path) -> bool:
+        return bool(path) and os.path.normpath(path) == os.path.normpath(
+            self.current_project_directory or "")
+
+    def _clipboard_files(self):
+        return files_from_mime(QApplication.clipboard().mimeData())
+
     def show_context_menu(self, pos):
         index = self.fileView.indexAt(pos)
         is_file = index.isValid()
         menu = QMenu(self)
 
         if is_file:
-            source_idx = self.proxyModel.mapToSource(index)
-            path = self.fileSystemModel.filePath(source_idx)
+            path = os.path.normpath(self._tree_path(index))
             is_dir = os.path.isdir(path)
-            parent_dir = path if is_dir else os.path.dirname(path)
+            sel = self.fileView.selectionModel()
+            if not sel.isRowSelected(index.row(), index.parent()):
+                self.fileView.setCurrentIndex(index)
+
+            selected = self._tree_selected_paths()
         else:
             path = None
             is_dir = False
-            parent_dir = self.fileSystemModel.rootPath()
+            self.fileView.clearSelection()
+            self.fileView.setCurrentIndex(QModelIndex())
+            selected = []
 
-        if is_file and not is_dir:
+        parent_dir = self._tree_target_dir(path)
+        single = len(selected) <= 1
+
+        if is_file and not is_dir and single:
             open_act = menu.addAction("Open")
             open_act.triggered.connect(lambda: self._open_file(path))
             menu.addSeparator()
@@ -1329,37 +2002,151 @@ class CircuitStudioEditor(QWidget):
         new_folder_act = menu.addAction("New Folder…")
         new_folder_act.triggered.connect(lambda: self._tree_new_folder(parent_dir))
 
+        menu.addSeparator()
+        movable = [p for p in selected if not self._is_project_root(p)]
+        self._tree_cut_act.setEnabled(bool(movable) and len(movable) == len(selected))
+        self._tree_copy_act.setEnabled(bool(selected))
+        self._tree_paste_act.setEnabled(bool(self._clipboard_files()[0]))
+        menu.addAction(self._tree_cut_act)
+        menu.addAction(self._tree_copy_act)
+        menu.addAction(self._tree_paste_act)
+
         if is_file:
             menu.addSeparator()
-            is_project_root = (os.path.normpath(path) == os.path.normpath(self.current_project_directory or ""))
-            if not is_project_root:
-                rename_act = menu.addAction("Rename…")
-                rename_act.triggered.connect(lambda: self._tree_rename(path))
+            self._tree_rename_act.setEnabled(single and not self._is_project_root(path))
+            self._tree_delete_act.setEnabled(True)
+            menu.addAction(self._tree_rename_act)
+            menu.addAction(self._tree_delete_act)
 
-            delete_act = menu.addAction("Delete")
-            delete_act.triggered.connect(lambda: self._tree_delete(path))
-
-        if is_file and not is_dir:
+        files = [p for p in selected if os.path.isfile(p)]
+        if files and len(files) == len(selected):
             menu.addSeparator()
             copy_act = menu.addAction("Copy to CIRCUITPY/lib/")
-            copy_act.triggered.connect(lambda: self._copy_to_lib(path))
+            copy_act.triggered.connect(lambda: [self._copy_to_lib(p) for p in files])
 
         menu.exec(self.fileView.mapToGlobal(pos))
+        for a in (self._tree_cut_act, self._tree_copy_act, self._tree_paste_act,
+                  self._tree_rename_act, self._tree_delete_act):
+            a.setEnabled(True)
+
+    def _tree_copy(self, cut: bool):
+        paths = self._tree_selected_paths()
+        if not paths:
+            return
+
+        if cut and any(self._is_project_root(p) for p in paths):
+            self.window.statusBar().showMessage("The project folder cannot be cut.", 3000)
+            return
+
+        QApplication.clipboard().setMimeData(files_to_mime(paths, cut))
+        what = paths[0] if len(paths) == 1 else f"{len(paths)} items"
+        what = os.path.basename(what) if len(paths) == 1 else what
+        verb = "Cut" if cut else "Copied"
+        self.window.statusBar().showMessage(f"{verb} {what}", 2000)
+
+    def _ask_conflict(self, name: str, is_dir: bool) -> str:
+        kind = "A folder" if is_dir else "A file"
+        box = QMessageBox(self.window)
+        box.setWindowTitle("Paste")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"{kind} named {name} is already here.")
+        replace = box.addButton("Replace", QMessageBox.ButtonRole.AcceptRole)
+        keep = box.addButton("Keep Both", QMessageBox.ButtonRole.AcceptRole)
+        skip = box.addButton("Skip", QMessageBox.ButtonRole.RejectRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(keep)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is replace:
+            return "replace"
+
+        if clicked is keep:
+            return "keep"
+
+        if clicked is skip:
+            return "skip"
+
+        return "cancel"
+
+    def _tree_paste(self, dest_dir: str = None):
+        sources, cut = self._clipboard_files()
+        if not sources:
+            self.window.statusBar().showMessage("Nothing to paste.", 2000)
+            return
+
+        if dest_dir is None:
+            cur = self.fileView.currentIndex()
+            picked = self._tree_path(cur) if cur.isValid() else None
+            dest_dir = self._tree_target_dir(picked)
+
+        if not os.path.isdir(dest_dir):
+            return
+
+        done, problems = paste_items(sources, dest_dir, cut, self._ask_conflict)
+
+        for src, target in done:
+            if cut:
+                self._repoint_open_tabs(src, target)
+            else:
+                self.note_file_written(target)
+
+        if cut and done:
+            QApplication.clipboard().clear()
+
+        if done:
+            last = done[-1][1]
+            QTimer.singleShot(150, lambda: self._tree_reveal(last))
+            what = os.path.basename(last) if len(done) == 1 else f"{len(done)} items"
+            verb = "Moved" if cut else "Pasted"
+            self.window.statusBar().showMessage(f"{verb} {what}", 3000)
+
+        if problems:
+            QMessageBox.warning(self.window, "Paste", "\n".join(problems))
+
+    def _tree_reveal(self, path: str):
+        try:
+            idx = self.proxyModel.mapFromSource(self.fileSystemModel.index(path))
+            if idx.isValid():
+                self.fileView.scrollTo(idx)
+                self.fileView.setCurrentIndex(idx)
+        except RuntimeError:
+            pass
+
+    def _tree_rename_selected(self):
+        paths = self._tree_selected_paths()
+        if len(paths) == 1 and not self._is_project_root(paths[0]):
+            self._tree_rename(paths[0])
+
+    def _tree_delete_selected(self):
+        paths = self._tree_selected_paths()
+        if len(paths) == 1:
+            self._tree_delete(paths[0])
+        elif paths:
+            self._tree_delete_many(paths)
 
     def _tree_new_file(self, parent_dir: str):
         name, ok = QInputDialog.getText(self.window, "New File", "File name:")
         if not ok or not name.strip():
             return
+
         name = name.strip()
         if not os.path.splitext(name)[1]:
             name += ".py"
+
+        problem = name_problem(name)
+        if problem:
+            QMessageBox.warning(self.window, "New File", problem)
+            return
+
         path = os.path.join(parent_dir, name)
         if os.path.exists(path):
             QMessageBox.warning(self.window, "New File", f"{name} already exists.")
             return
+
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("")
+
             self._open_file(path)
             self.window.statusBar().showMessage(f"Created {name}", 2000)
         except Exception as e:
@@ -1369,12 +2156,21 @@ class CircuitStudioEditor(QWidget):
         name, ok = QInputDialog.getText(self.window, "New Folder", "Folder name:")
         if not ok or not name.strip():
             return
-        path = os.path.join(parent_dir, name.strip())
+
+        name = name.strip()
+        problem = name_problem(name)
+        if problem:
+            QMessageBox.warning(self.window, "New Folder", problem)
+            return
+
+        path = os.path.join(parent_dir, name)
         if os.path.exists(path):
             QMessageBox.warning(self.window, "New Folder", f"{name} already exists.")
             return
+
         try:
             os.makedirs(path)
+            QTimer.singleShot(150, lambda: self._tree_reveal(path))
             self.window.statusBar().showMessage(f"Created folder {name}", 2000)
         except Exception as e:
             QMessageBox.critical(self.window, "New Folder Error", str(e))
@@ -1386,12 +2182,19 @@ class CircuitStudioEditor(QWidget):
         )
         if not ok or not new_name.strip() or new_name.strip() == old_name:
             return
+
         new_name = new_name.strip()
+        problem = name_problem(new_name)
+        if problem:
+            QMessageBox.warning(self.window, "Rename", problem)
+            return
+
         new_path = os.path.join(os.path.dirname(path), new_name)
         same_item = os.path.normcase(new_path) == os.path.normcase(path)
         if not same_item and os.path.exists(new_path):
             QMessageBox.warning(self.window, "Rename", f"{new_name} already exists.")
             return
+
         try:
             if same_item and os.name == 'nt':
                 import uuid
@@ -1400,47 +2203,92 @@ class CircuitStudioEditor(QWidget):
                 os.rename(tmp, new_path)
             else:
                 os.rename(path, new_path)
+
             if os.path.normpath(path) == os.path.normpath(self.current_project_directory or ""):
                 self._open_project(new_path)
-            # Repoint all open tabs whose file lived at or under the old path.
+
             self._repoint_open_tabs(path, new_path)
-            self.window.statusBar().showMessage(f"Renamed {old_name} -> {new_name}", 2000)
+            QTimer.singleShot(150, lambda: self._tree_reveal(new_path))
+            self.window.statusBar().showMessage(f"Renamed {old_name} to {new_name}", 2000)
         except Exception as e:
             QMessageBox.critical(self.window, "Rename Error", str(e))
+
+    def _unsaved_under(self, paths):
+        out = []
+        for i in range(self.editor_tab_widget.count()):
+            w = self.editor_tab_widget.widget(i)
+            fp = getattr(w, '_file_path', None) or getattr(w, 'current_file', None)
+            if fp and getattr(w, '_modified', False):
+                if any(_is_under(fp, p) for p in paths):
+                    out.append(os.path.basename(fp))
+
+        return out
+
+    def _remove_path(self, path: str):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
 
     def _tree_delete(self, path: str):
         name = os.path.basename(path)
         kind = "folder" if os.path.isdir(path) else "file"
+        unsaved = self._unsaved_under([path])
+        extra = ("\n\nUnsaved changes will be lost in: " + ", ".join(unsaved)) if unsaved else ""
         reply = QMessageBox.question(
             self.window, "Delete",
-            f"Delete {kind}  {name}?\nThis cannot be undone.",
+            f"Delete {kind} {name}?\nThis cannot be undone.{extra}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+
         try:
-            import shutil
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            else:
-                os.remove(path)
-            # Close any open tabs whose files lived at or under the deleted
-            # path so a later save can't silently recreate the deleted file.
+            self._remove_path(path)
             self._close_tabs_under_path(path)
             self.window.statusBar().showMessage(f"Deleted {name}", 2000)
         except Exception as e:
             QMessageBox.critical(self.window, "Delete Error", str(e))
+
+    def _tree_delete_many(self, paths):
+        unsaved = self._unsaved_under(paths)
+        extra = ("\n\nUnsaved changes will be lost in: " + ", ".join(unsaved)) if unsaved else ""
+        names = "\n".join("  " + os.path.basename(p) for p in paths[:10])
+        if len(paths) > 10:
+            names += f"\n  and {len(paths) - 10} more"
+
+        reply = QMessageBox.question(
+            self.window, "Delete",
+            f"Delete these {len(paths)} items?\n\n{names}\n\nThis cannot be undone.{extra}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        problems = []
+        gone = 0
+        for p in paths:
+            try:
+                self._remove_path(p)
+                self._close_tabs_under_path(p)
+                gone += 1
+            except Exception as e:
+                problems.append(f"{os.path.basename(p)}: {e}")
+
+        self.window.statusBar().showMessage(f"Deleted {gone} items", 2000)
+        if problems:
+            QMessageBox.critical(self.window, "Delete Error", "\n".join(problems))
 
     def _copy_to_lib(self, path: str):
         drive = self._board_drive or detect_circuitpy()
         if not drive:
             QMessageBox.warning(self.window, "No Board", "No CIRCUITPY drive detected.")
             return
+
         lib_dir = os.path.join(drive, "lib")
-        os.makedirs(lib_dir, exist_ok=True)
         dest = os.path.join(lib_dir, os.path.basename(path))
         try:
-            import shutil
+            os.makedirs(lib_dir, exist_ok=True)
             shutil.copy2(path, dest)
             self.window.statusBar().showMessage(f"Copied to {dest}", 2000)
         except Exception as e:
@@ -1452,15 +2300,18 @@ class CircuitStudioEditor(QWidget):
             workspace = QFileDialog.getExistingDirectory(self.window, "Select Workspace")
             if not workspace:
                 return
+
         name, ok = QInputDialog.getText(self.window, "New Project", "Project name:")
         if not ok or not name.strip():
             return
+
         project_dir = os.path.join(workspace, name.strip())
         os.makedirs(project_dir, exist_ok=True)
         starter = os.path.join(project_dir, "code.py")
         if not os.path.exists(starter):
             with open(starter, 'w', encoding='utf-8') as f:
                 f.write(_CP_STARTER_TEMPLATE)
+
         self._open_project(project_dir)
         self._open_file(starter)
 
@@ -1470,16 +2321,11 @@ class CircuitStudioEditor(QWidget):
             self._open_project(d)
 
     def _open_project(self, path: str):
-        """Root the file tree at path, showing it as a named top-level node.
-
-        Strategy:
-          - setRootPath(parent)  so QFileSystemModel loads the parent directory
-          - setRootIndex(parent) so the tree shows parent's children
-          - set_root_filter()    so only `path` is visible at that level
-          - expand `path` immediately so its contents are shown
-        Drive roots (D:/) are their own parent, so they show without filtering.
-        """
+        """Root the file tree at path, shown as a named top level node."""
         self.current_project_directory = path
+        if getattr(self, "_manual_port", None):
+            self.debugger_panel.set_serial_project(path)
+
         path = os.path.normpath(path)
         parent = os.path.dirname(path)
 
@@ -1498,14 +2344,18 @@ class CircuitStudioEditor(QWidget):
             self.fileView.setRootIndex(proxy_idx)
             QTimer.singleShot(100, lambda: self._expand_project_node(path))
 
-        self.window.setWindowTitle(f"RV Circuit Studio - {os.path.basename(path)}")
+        self.window.setWindowTitle(f"RV Circuit Studio  |  {os.path.basename(path)}")
 
     def _expand_project_node(self, path: str):
-        proj_src   = self.fileSystemModel.index(path)
-        proj_proxy = self.proxyModel.mapFromSource(proj_src)
-        if proj_proxy.isValid():
-            self.fileView.expand(proj_proxy)
-            self.fileView.scrollTo(proj_proxy)
+        # Runs from a timer, which can fire after the window has closed.
+        try:
+            proj_src   = self.fileSystemModel.index(path)
+            proj_proxy = self.proxyModel.mapFromSource(proj_src)
+            if proj_proxy.isValid():
+                self.fileView.expand(proj_proxy)
+                self.fileView.scrollTo(proj_proxy)
+        except RuntimeError:
+            pass
 
     def _refresh_explorer(self):
         if self.current_project_directory:
@@ -1532,21 +2382,18 @@ class CircuitStudioEditor(QWidget):
 
     def apply_ui_font_size(self, size: int):
         self.repl_panel.set_font_size(size)
-        font_css = f"font-size: {size}pt;"
+        font_css = f"font-size: {ui_pt(size)};"
         self.fileView.setStyleSheet(f"QTreeView {{ {font_css} }}")
         if hasattr(self, 'snippet_manager') and self.snippet_manager:
             self.snippet_manager.tree_widget.setStyleSheet(f"QTreeWidget {{ {font_css} }}")
+
         self.bottom_panel.setStyleSheet(
             f"QTabWidget::pane {{ border-top: 1px solid {CS_ACCENT_SOFT}; }}\n"
             f"QTabBar::tab {{ {font_css} }}"
         )
 
     def apply_editor_settings(self, config: dict = None):
-        """Apply the editor settings the dialog writes.
-
-        tab_width, autocomplete, line_numbers and vim_mode were round tripped
-        through the config and never read by anything.
-        """
+        """Apply the editor settings to every open tab."""
         cfg = (config or self._load_config()).get("editor", {})
         width  = int(cfg.get("tab_width", 4))
         auto   = bool(cfg.get("autocomplete", True))
@@ -1557,14 +2404,19 @@ class CircuitStudioEditor(QWidget):
             q = getattr(w, "qpart", None)
             if q is None:
                 continue
+
             try:
                 q.indentWidth = width
                 q.completionEnabled = auto
                 if hasattr(q, "_margins") and q._margins:
                     q._margins[0].setVisible(nums)
                     q.updateViewport()
+
                 if hasattr(q, "vimModeEnabled"):
                     q.vimModeEnabled = vim
+
+                q.apply_view_settings(cfg)
+                w.set_autosave_minutes(cfg.get("autosave_minutes", 5))
             except Exception:
                 pass
 
@@ -1582,10 +2434,29 @@ class CircuitStudioEditor(QWidget):
         idx = self.editor_tab_widget.currentIndex()
         if idx < 0:
             return
+
         widget = self.editor_tab_widget.widget(idx)
-        if hasattr(widget, 'qpart'):
-            self._find_replace_dlg = FindReplaceWidget(widget)
-            self._find_replace_dlg.show()
+        if not hasattr(widget, 'qpart'):
+            return
+
+        from shiboken6 import isValid
+        dlg = getattr(self, "_find_replace_dlg", None)
+        if dlg is None or not isValid(dlg):
+            dlg = FindReplaceWidget(widget, host=self)
+            self._find_replace_dlg = dlg
+        else:
+            dlg.editor_widget = widget
+
+        # A one line selection becomes the search text.
+        sel = widget.qpart.textCursor().selectedText()
+        if sel and " " not in sel and len(sel) <= 200:
+            dlg.find_input.setText(sel)
+
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg.find_input.setFocus()
+        dlg.find_input.selectAll()
 
     def _load_config(self):
         from .app import CONFIG_FILE
@@ -1595,11 +2466,11 @@ class CircuitStudioEditor(QWidget):
                     return json.load(f)
             except Exception:
                 pass
+
         return {}
 
     def _repoint_open_tabs(self, old_path: str, new_path: str):
-        """After a rename, update every open tab whose file lived at or under
-        old_path so that future saves go to the new location."""
+        """Point open tabs at their new paths after a rename."""
         old_norm = os.path.normcase(os.path.abspath(old_path))
         sep = os.sep
         for i in range(self.editor_tab_widget.count()):
@@ -1607,23 +2478,39 @@ class CircuitStudioEditor(QWidget):
             fp = getattr(w, '_file_path', None) or getattr(w, 'current_file', None)
             if not fp:
                 continue
+
             fp_norm = os.path.normcase(os.path.abspath(fp))
             if fp_norm == old_norm:
-                # Exact match (file renamed directly)
-                w._file_path = new_path
-                w.current_file = new_path
-                self.editor_tab_widget.setTabText(i, os.path.basename(new_path))
+                updated = new_path
+                star = " *" if getattr(w, '_modified', False) else ""
+                self.editor_tab_widget.setTabText(i, os.path.basename(new_path) + star)
             elif fp_norm.startswith(old_norm + sep):
-                # Child of a renamed folder
-                rel = fp[len(old_path):]
-                updated = new_path + rel
-                w._file_path = updated
-                w.current_file = updated
-                # Tab title (filename) doesn't change for folder renames.
+                updated = new_path + fp[len(old_path):]
+            else:
+                continue
+
+            w._file_path = updated
+            w.current_file = updated
+            qpart = getattr(w, 'qpart', None)
+            old_ext = os.path.splitext(fp)[1].lower()
+            new_ext = os.path.splitext(updated)[1].lower()
+            if qpart is not None and old_ext != new_ext:
+                try:
+                    if updated.lower().endswith('.rova'):
+                        syntax_path = updated[:-5] + '.cpp'
+                    else:
+                        syntax_path = updated
+
+                    qpart.detectSyntax(sourceFilePath=syntax_path)
+                except Exception:
+                    pass
+
+            if qpart is not None and self.debugger_panel.has_gutter(qpart):
+                self._repoint_gutter(w, updated)
+                self.debugger_panel.forget_breakpoints(fp)
 
     def _close_tabs_under_path(self, path: str):
-        """After a delete, close every open tab whose file lived at or under
-        path. Iterate from the end so indices don't shift."""
+        """Close tabs for files at or under a deleted path."""
         norm = os.path.normcase(os.path.abspath(path))
         sep = os.sep
         for i in range(self.editor_tab_widget.count() - 1, -1, -1):
@@ -1631,6 +2518,7 @@ class CircuitStudioEditor(QWidget):
             fp = getattr(w, '_file_path', None) or getattr(w, 'current_file', None)
             if not fp:
                 continue
+
             fp_norm = os.path.normcase(os.path.abspath(fp))
             if fp_norm == norm or fp_norm.startswith(norm + sep):
                 if w and hasattr(w, 'qpart'):
@@ -1639,26 +2527,25 @@ class CircuitStudioEditor(QWidget):
                         w.qpart.terminate()
                     except Exception:
                         pass
+
                 if hasattr(w, 'autosave_timer'):
                     try:
                         w.autosave_timer.stop()
                     except Exception:
                         pass
+
                 self.editor_tab_widget.removeTab(i)
                 if w is not None:
                     w.deleteLater()
 
     def confirm_close(self) -> bool:
-        """Prompt for unsaved tabs before the app quits.
-
-        Returns False if the user cancels, in which case the window must stay
-        open. Previously the app exited without ever checking _modified.
-        """
+        """Prompt for unsaved tabs before quitting. Returns False to cancel."""
         dirty = []
         for i in range(self.editor_tab_widget.count()):
             w = self.editor_tab_widget.widget(i)
             if getattr(w, '_modified', False):
                 dirty.append((i, _strip_dirty(self.editor_tab_widget.tabText(i))))
+
         if not dirty:
             return True
 
@@ -1673,18 +2560,19 @@ class CircuitStudioEditor(QWidget):
         )
         if reply == QMessageBox.StandardButton.Cancel:
             return False
+
         if reply == QMessageBox.StandardButton.Discard:
             return True
+
         for i, _ in dirty:
             self.editor_tab_widget.setCurrentIndex(i)
             if not self.on_save():
                 return False
+
         return True
 
     def terminate_editors(self):
-        """qutepart requires terminate() before the app stops or its
-        highlighter and completer threads can crash on shutdown. close_tab
-        does this per tab; tabs still open at quit were being skipped."""
+        """qutepart needs terminate() before exit or its threads can crash."""
         for i in range(self.editor_tab_widget.count()):
             w = self.editor_tab_widget.widget(i)
             try:
@@ -1694,4 +2582,4 @@ class CircuitStudioEditor(QWidget):
                 pass
 
     def save_editor_state(self):
-        pass  # Extend later to persist open tabs
+        pass

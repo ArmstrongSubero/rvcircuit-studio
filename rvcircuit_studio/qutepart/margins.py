@@ -11,15 +11,19 @@ class MarginBase:
     """Base class which each margin should derive from
     """
 
-    # The parent class derives from QWidget and mixes MarginBase in at
-    # run-time. Thus the signal declaration and emmitting works here too.
+    # Margins derive from both QWidget and MarginBase, so the signal
+    # declaration and emitting work here too.
     blockClicked = Signal(QTextBlock)
 
-    def __init__(self, parent, name, bit_count):
+    def __init__(self, parent=None, name=None, bit_count=0):
         """qpart: reference to the editor
            name: margin identifier
            bit_count: number of bits to be used by the margin
         """
+        if parent is None:
+            # Called with no arguments through QWidget's super(); the margin
+            # calls this itself.
+            return
         self._qpart = parent
         self._name = name
         self._bit_count = bit_count
@@ -112,7 +116,7 @@ class MarginBase:
         if currentUserState in [ 0, -1 ]:
             block.setUserState(newMarginValue)
         else:
-            marginMask = 2 ** self._bit_count - 1
+            marginMask = (2 ** self._bit_count - 1) << self._bitRange[0]
             otherMarginsValue = currentUserState & ~marginMask
             block.setUserState(newMarginValue | otherMarginsValue)
 

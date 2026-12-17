@@ -23,15 +23,17 @@ import urllib.error
 from .common import *
 from . import bundle_logic as bl
 
-ADAFRUIT_BUNDLE_API = "https://api.github.com/repos/adafruit/Adafruit_CircuitPython_Bundle/releases/latest"
+ADAFRUIT_BUNDLE_API = (
+    "https://api.github.com/repos/adafruit/"
+    "Adafruit_CircuitPython_Bundle/releases/latest"
+)
 
 BUNDLE_CACHE_DIR = os.path.join(
     os.environ.get("APPDATA", os.path.expanduser("~")),
     "CircuitStudio", "bundle_cache"
 )
 
-# Bump this whenever the cached index/manifest shape changes so old caches
-# built by a previous version are ignored and transparently rebuilt.
+# Bump when the cache format changes so old caches are rebuilt.
 CACHE_FORMAT = 2
 
 
@@ -56,30 +58,33 @@ def _find_zip_asset(assets: list, major: str) -> dict | None:
         name = asset.get("name", "")
         if f"-{major}.x-mpy-" in name and name.endswith(".zip"):
             return asset
+
     for asset in assets:
         name = asset.get("name", "")
         if "-mpy-" in name and name.endswith(".zip"):
             return asset
+
     return None
 
 
 def _find_json_asset(assets: list, major: str) -> dict | None:
-    """The manifest is the bundle's .json asset. Its name is version-agnostic,
-    e.g. 'adafruit-circuitpython-bundle-20260602.json' (no -X.x-mpy- segment),
-    so match by the bundle prefix while excluding the examples/py variants."""
+    """The bundle's .json manifest asset."""
     for asset in assets:
         name = asset.get("name", "")
         low = name.lower()
         if not low.endswith(".json"):
             continue
+
         if "examples" in low or "-py-" in low:
             continue
+
         if "bundle" in low:
             return asset
-    # last resort: any .json
+
     for asset in assets:
         if asset.get("name", "").lower().endswith(".json"):
             return asset
+
     return None
 
 
@@ -99,6 +104,7 @@ def _http_download(url: str, dest_path: str, progress_cb=None):
                 chunk = resp.read(65536)
                 if not chunk:
                     break
+
                 f.write(chunk)
                 downloaded += len(chunk)
                 if progress_cb and total:
@@ -106,40 +112,31 @@ def _http_download(url: str, dest_path: str, progress_cb=None):
 
 
 def _extract_bundle_index(zip_path: str) -> dict:
-    """
-    Scan bundle zip and build a library index keyed by lowercase stem.
-
-    Bundle layout:
-        <root>/lib/<single_file>.mpy   -> one file-library
-        <root>/lib/<package>/...       -> one package-library (folder)
-
-    A library is ONLY the thing sitting directly under lib/. Files nested
-    inside a package (e.g. adafruit_hashlib/_md5.mpy) belong to that package
-    and must never appear as their own entry.
-    """
+    """Index the bundle zip by lowercase name."""
     index = {}
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             name = info.filename
             if "/lib/" not in name:
                 continue
+
             after = name.split("/lib/", 1)[1]
             if not after or after.endswith("/"):
-                continue  # the lib/ dir entry itself or a sub-dir marker
+                continue
+
             parts = after.split("/")
             head = parts[0]
 
             if len(parts) == 1:
-                # single file directly under lib/  -> a file-library
                 if not head.lower().endswith((".py", ".mpy")):
                     continue
+
                 stem = head.rsplit(".", 1)[0].lower()
                 index[stem] = {
                     "file": head, "path": name, "size": info.file_size,
                     "is_dir": False, "dir_path": "",
                 }
             else:
-                # nested -> belongs to package <head>; key by the package only
                 stem = head.lower()
                 dir_path = name.split("/lib/", 1)[0] + "/lib/" + head + "/"
                 if stem not in index or not index[stem].get("is_dir"):
@@ -147,7 +144,9 @@ def _extract_bundle_index(zip_path: str) -> dict:
                         "file": head, "path": "", "size": 0,
                         "is_dir": True, "dir_path": dir_path,
                     }
+
                 index[stem]["size"] += info.file_size
+
     return index
 
 
@@ -161,6 +160,7 @@ def _install_from_zip(zip_path: str, lib_entry: dict, lib_dir: str):
             for member in zf.namelist():
                 if not member.startswith(prefix) or member.endswith("/"):
                     continue
+
                 rel = member[len(prefix):]
                 dest = os.path.join(lib_dir, pkg_name, rel)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -174,58 +174,51 @@ def _install_from_zip(zip_path: str, lib_entry: dict, lib_dir: str):
 
 
 def load_cached_bundle(cp_major: str):
-    """
-    Return (zip_path, index, manifest) from the on-disk cache for this major
-    version, or None if no usable cache exists. Used by the editor's
-    auto-detect so it can resolve/install without opening the dialog.
-    """
+    """Cached bundle for this major version, or None."""
     index_path = _bundle_index_path("adafruit")
     if not os.path.exists(index_path):
         return None
+
     try:
         with open(index_path, "r") as f:
             data = json.load(f)
+
         if data.get("format") != CACHE_FORMAT:
             return None
+
         if data.get("major") != str(cp_major):
             return None
+
         zip_path = data.get("zip_path", "")
         index = data.get("index") or {}
         if not index or not os.path.exists(zip_path):
             return None
+
         return zip_path, index, (data.get("manifest") or {})
     except Exception:
         return None
 
 
 def install_libraries(zip_path: str, index: dict, stems: list, lib_dir: str):
-    """
-    Install a list of library stems from the cached bundle zip into lib_dir.
-    Returns (installed, skipped) lists of stems. Skips anything not in index.
-    """
+    """Install libraries from the bundle zip into lib_dir."""
     installed, skipped = [], []
     for stem in stems:
         entry = index.get(stem)
         if not entry:
             skipped.append(stem)
             continue
+
         try:
             _install_from_zip(zip_path, entry, lib_dir)
             installed.append(stem)
         except Exception:
             skipped.append(stem)
+
     return installed, skipped
 
 
 class LibraryManagerDialog(QDialog):
-    """
-    Library manager with parity to the CircuitPython online IDE:
-      - Installed view with version-based update detection
-      - Bundle browser with search + one-click install
-      - Dependency resolution from the bundle JSON manifest
-      - Auto Install: scan the open project and install exactly what it imports
-      - Update All: bring every outdated library up to the bundle version
-    """
+    """Browse, install and update libraries from the Adafruit bundle."""
 
     _status_signal   = Signal(str)
     _progress_signal = Signal(int)
@@ -233,7 +226,7 @@ class LibraryManagerDialog(QDialog):
     _install_done    = Signal(str, bool, str)    # lib stem, success, message
     _batch_done      = Signal(str)               # summary message
     _refresh_signal  = Signal()
-    _download_done   = Signal()                  # re-enable the button
+    _download_done   = Signal()
 
     def __init__(self, drive_path: str, cp_version: str = "9",
                  project_dir: str = None, parent=None):
@@ -243,9 +236,9 @@ class LibraryManagerDialog(QDialog):
         self.cp_major    = _parse_cp_major(cp_version)
         self.project_dir = project_dir
         self._bundle_zip = None     # cached zip path
-        self._index      = {}       # stem -> file entry
-        self._manifest   = {}       # stem -> {version, dependencies, external_dependencies}
-        self._installed  = {}       # stem -> {name, size, path, version}
+        self._index      = {}       # stem to file entry
+        self._manifest   = {}       # stem to version and dependencies
+        self._installed  = {}       # stem to name, size, path and version
 
         self.setWindowTitle("Library Manager")
         self.setMinimumSize(700, 560)
@@ -262,15 +255,13 @@ class LibraryManagerDialog(QDialog):
         self._try_load_cache()
         self._refresh_installed()
 
-    # ------------------------------------------------------------------ UI
-
     def _build_ui(self):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
         top = QHBoxLayout()
         title = QLabel("Library Manager")
-        title.setStyleSheet(f"font-size: 13pt; font-weight: bold; color: {CS_PRIMARY};")
+        title.setStyleSheet(f"font-size: {ui_pt(13)}; font-weight: bold; color: {CS_PRIMARY};")
         top.addWidget(title)
         top.addStretch()
 
@@ -289,7 +280,7 @@ class LibraryManagerDialog(QDialog):
         top.addWidget(self.auto_install_btn)
 
         self.version_label = QLabel(f"CircuitPython {self.cp_major}.x bundle")
-        self.version_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+        self.version_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
         top.addWidget(self.version_label)
         root.addLayout(top)
 
@@ -311,7 +302,7 @@ class LibraryManagerDialog(QDialog):
 
         status_row = QHBoxLayout()
         self.status_label = QLabel("Ready.")
-        self.status_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+        self.status_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
         status_row.addWidget(self.status_label)
         status_row.addStretch()
         self.progress_bar = QProgressBar()
@@ -334,8 +325,9 @@ class LibraryManagerDialog(QDialog):
         if self.lib_dir:
             path_label = QLabel(f"CIRCUITPY/lib/  ->  {self.lib_dir}")
         else:
-            path_label = QLabel("No board connected - showing bundle browser only.")
-        path_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+            path_label = QLabel("No board connected. Showing the bundle only.")
+
+        path_label.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
         layout.addWidget(path_label)
 
         self.installed_list = QListWidget()
@@ -414,7 +406,7 @@ class LibraryManagerDialog(QDialog):
         self.browse_list.itemSelectionChanged.connect(self._update_install_btn)
 
         note = QLabel("Dependencies are resolved and installed automatically.")
-        note.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt; font-style: italic;")
+        note.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)}; font-style: italic;")
         btn_row.addWidget(self.install_btn)
         btn_row.addStretch()
         btn_row.addWidget(note)
@@ -422,14 +414,12 @@ class LibraryManagerDialog(QDialog):
 
         self._browse_placeholder = QLabel(
             "Click  Download Bundle  to fetch the Adafruit CircuitPython Library Bundle.\n"
-            "It will be cached on your PC - you only need to download it once per version."
+            "It is cached on your PC, so you only need it once per version."
         )
         self._browse_placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._browse_placeholder.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 10pt;")
+        self._browse_placeholder.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(10)};")
         self.browse_list.addItem("")
         layout.insertWidget(2, self._browse_placeholder)
-
-    # ------------------------------------------------------- installed view
 
     def _refresh_installed(self):
         self.installed_list.clear()
@@ -438,6 +428,7 @@ class LibraryManagerDialog(QDialog):
             self.installed_list.addItem("(lib/ folder not found)")
             self.update_all_btn.setEnabled(False)
             return
+
         entries = sorted(os.listdir(self.lib_dir))
         if not entries:
             self.installed_list.addItem("(no libraries installed)")
@@ -452,6 +443,7 @@ class LibraryManagerDialog(QDialog):
                 size = os.path.getsize(full) if os.path.isfile(full) else 0
             except Exception:
                 size = 0
+
             installed_ver = bl.read_installed_version(full)
             self._installed[stem] = {
                 "name": name, "size": size, "path": full, "version": installed_ver,
@@ -469,13 +461,16 @@ class LibraryManagerDialog(QDialog):
             iv = bl.version_to_string(installed_ver) or "?"
             if outdated:
                 outdated_count += 1
-                label = f"!  {name}   (v{iv} -> v{bl.version_to_string(bundle_ver)})  update available"
+                new_ver = bl.version_to_string(bundle_ver)
+                label = f"!  {name}   (v{iv} -> v{new_ver})  update available"
             else:
                 label = f"   {name}   (v{iv})" if installed_ver else f"   {name}"
+
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, name)
             if outdated:
                 item.setForeground(QColor(CS_WARNING))
+
             self.installed_list.addItem(item)
 
         self.update_all_btn.setEnabled(outdated_count > 0 and bool(self._bundle_zip))
@@ -489,19 +484,23 @@ class LibraryManagerDialog(QDialog):
         for stem, info in self._installed.items():
             if stem not in self._manifest:
                 continue
+
             bundle_ver = bl.parse_version(self._manifest[stem].get("version", ""))
             if (bundle_ver is not None and info["version"] is not None
                     and bl.compare_versions(info["version"], bundle_ver) < 0):
                 out.append(stem)
+
         return out
 
     def _remove_selected(self):
         item = self.installed_list.currentItem()
         if not item:
             return
+
         name = item.data(Qt.ItemDataRole.UserRole)
         if not name:
             return
+
         reply = QMessageBox.question(
             self, "Remove Library",
             f"Remove  {name}  from CIRCUITPY/lib/?",
@@ -514,6 +513,7 @@ class LibraryManagerDialog(QDialog):
                     shutil.rmtree(path)
                 else:
                     os.remove(path)
+
                 self._refresh_installed()
                 self._on_status(f"Removed {name}")
             except Exception as e:
@@ -526,26 +526,32 @@ class LibraryManagerDialog(QDialog):
         )
         if not paths:
             return
-        os.makedirs(self.lib_dir, exist_ok=True)
+
+        lib_dir = self._resolve_lib_dir()
+        if not lib_dir:
+            return
+
         for path in paths:
             try:
-                shutil.copy2(path, os.path.join(self.lib_dir, os.path.basename(path)))
+                os.makedirs(lib_dir, exist_ok=True)
+                shutil.copy2(path, os.path.join(lib_dir, os.path.basename(path)))
             except Exception as e:
                 QMessageBox.critical(self, "Error", str(e))
-        self._refresh_installed()
 
-    # --------------------------------------------------------- bundle cache
+        self._refresh_installed()
 
     def _try_load_cache(self):
         index_path = _bundle_index_path("adafruit")
         if not os.path.exists(index_path):
             return
+
         try:
             with open(index_path, "r") as f:
                 data = json.load(f)
-            # Ignore caches written by an older format; they rebuild on demand.
+
             if data.get("format") != CACHE_FORMAT:
                 return
+
             if data.get("major") == self.cp_major and data.get("index"):
                 zip_path = data.get("zip_path", "")
                 if os.path.exists(zip_path):
@@ -576,14 +582,16 @@ class LibraryManagerDialog(QDialog):
 
             zip_name = zip_asset["name"]
             zip_path = os.path.join(cache, zip_name)
-            if not os.path.exists(zip_path):
+            if not (os.path.exists(zip_path) and zipfile.is_zipfile(zip_path)):
                 self._status_signal.emit(f"Downloading {zip_name}...")
-                _http_download(zip_asset["browser_download_url"], zip_path,
+                # Download to .part so a dropped connection never leaves a bad zip.
+                part = zip_path + ".part"
+                _http_download(zip_asset["browser_download_url"], part,
                                progress_cb=lambda p: self._progress_signal.emit(p))
+                os.replace(part, zip_path)
             else:
                 self._status_signal.emit("Using cached bundle ZIP...")
 
-            # manifest (dependency + version metadata)
             manifest = {}
             json_asset = _find_json_asset(assets, major)
             if json_asset:
@@ -611,8 +619,6 @@ class LibraryManagerDialog(QDialog):
             self._status_signal.emit(f"Error: {e}")
         finally:
             self._progress_signal.emit(0)
-            # Runs on every exit path. Without it a failed download left the
-            # button disabled until the dialog was reopened.
             self._download_done.emit()
 
     def _on_download_done(self):
@@ -629,8 +635,9 @@ class LibraryManagerDialog(QDialog):
             self._browse_placeholder.hide()
             self._browse_placeholder.setParent(None)
             self._browse_placeholder = None
-        deps = "with dependency data" if self._manifest else "(no manifest - deps unavailable)"
-        self._on_status(f"Bundle ready - {len(index):,} libraries available {deps}.")
+
+        deps = "with dependency data" if self._manifest else "(no dependency data)"
+        self._on_status(f"Bundle ready. {len(index):,} libraries available {deps}.")
         self._populate_browse(index)
         self._refresh_installed()
 
@@ -640,17 +647,20 @@ class LibraryManagerDialog(QDialog):
         for stem in sorted(index.keys()):
             if query and query not in stem:
                 continue
+
             entry = index[stem]
             installed = stem in self._installed
             mark = "[*] " if installed else "      "
             ver = ""
             if stem in self._manifest:
-                ver = f"   v{self._manifest[stem].get('version','')}"
+                ver = f"   v{self._manifest[stem].get('version', '')}"
+
             label = f"{mark}{entry['file']}{ver}"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, stem)
             if installed:
                 item.setForeground(QColor(CS_PRIMARY))
+
             self.browse_list.addItem(item)
 
     def _update_install_btn(self):
@@ -663,17 +673,14 @@ class LibraryManagerDialog(QDialog):
             self._populate_browse(self._index)
             self._update_install_btn()
 
-    # ------------------------------------------------------- install paths
-
     def _resolve_lib_dir(self) -> str | None:
         """Return the install target, prompting for a folder if no board."""
         if self.lib_dir:
             return self.lib_dir
+
         QMessageBox.information(
             self, "No Board Connected",
-            "No CIRCUITPY drive detected.\n\n"
-            "Connect your CircuitPython board and reopen the Library Manager\n"
-            "to install directly to CIRCUITPY/lib/, or pick a folder to save into."
+            "No board connected. Pick a folder to install into instead."
         )
         chosen = QFileDialog.getExistingDirectory(
             self, "Select destination folder",
@@ -686,29 +693,35 @@ class LibraryManagerDialog(QDialog):
         """Resolve dependency closure if we have a manifest, else pass through."""
         if self._manifest:
             return bl.resolve_dependencies(self._manifest, stems)
+
         return sorted(set(stems))
 
     def _install_selected(self):
         item = self.browse_list.currentItem()
         if not item or not self._bundle_zip:
             return
+
         stem = item.data(Qt.ItemDataRole.UserRole)
         lib_dir = self._resolve_lib_dir()
         if not lib_dir:
             return
+
         targets = self._expand_with_deps([stem])
         self._run_batch_install(targets, lib_dir, headline=f"Installing {stem} + deps")
 
     def _update_all(self):
         if not self._bundle_zip:
             return
+
         lib_dir = self._resolve_lib_dir()
         if not lib_dir:
             return
+
         outdated = self._outdated_stems()
         if not outdated:
             self._on_status("Everything is already up to date.")
             return
+
         targets = self._expand_with_deps(outdated)
         self._run_batch_install(targets, lib_dir, headline=f"Updating {len(outdated)} libraries")
 
@@ -716,10 +729,10 @@ class LibraryManagerDialog(QDialog):
         if not self.project_dir or not os.path.isdir(self.project_dir):
             QMessageBox.information(
                 self, "Auto Install",
-                "Auto Install needs an open project folder to scan.\n\n"
-                "Open your project (the folder containing code.py / main.py) and try again."
+                "Open a project folder first."
             )
             return
+
         if not self._bundle_zip or not self._index:
             QMessageBox.information(
                 self, "Auto Install",
@@ -728,13 +741,13 @@ class LibraryManagerDialog(QDialog):
             )
             self.tabs.setCurrentIndex(1)
             return
+
         lib_dir = self._resolve_lib_dir()
         if not lib_dir:
             return
 
         imports = bl.collect_top_level_imports(self.project_dir)
         wanted = [i for i in imports if bl.is_bundle_library(i)]
-        # keep only names the bundle actually knows about
         known = [i for i in wanted if i.lower() in self._index or i.lower() in self._manifest]
         unknown = [i for i in wanted if i not in known]
 
@@ -742,6 +755,7 @@ class LibraryManagerDialog(QDialog):
             msg = "No installable bundle libraries were found in your project's imports."
             if unknown:
                 msg += "\n\nNot in bundle (likely your own modules): " + ", ".join(unknown)
+
             QMessageBox.information(self, "Auto Install", msg)
             return
 
@@ -751,14 +765,17 @@ class LibraryManagerDialog(QDialog):
         detail = "Will install:\n  " + "\n  ".join(known)
         if added_by_deps:
             detail += "\n\nPulled in as dependencies:\n  " + "\n  ".join(added_by_deps)
+
         if unknown:
             detail += "\n\nSkipped (not in bundle):\n  " + "\n  ".join(unknown)
+
         reply = QMessageBox.question(
             self, "Auto Install", detail + "\n\nProceed?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+
         self._run_batch_install(targets, lib_dir, headline="Auto installing")
 
     def _run_batch_install(self, stems: list[str], lib_dir: str, headline: str):
@@ -774,6 +791,7 @@ class LibraryManagerDialog(QDialog):
             if total == 0:
                 self._batch_done.emit("Nothing to install.")
                 return
+
             installed, skipped, failed = [], [], []
             for i, stem in enumerate(stems):
                 entry = self._index.get(stem)
@@ -781,7 +799,7 @@ class LibraryManagerDialog(QDialog):
                     skipped.append(stem)
                     self._progress_signal.emit(int((i + 1) * 100 / total))
                     continue
-                # skip if already at bundle version
+
                 cur = self._installed.get(stem, {}).get("version")
                 bundle_ver = bl.parse_version(self._manifest.get(stem, {}).get("version", "")) \
                     if self._manifest else None
@@ -789,22 +807,27 @@ class LibraryManagerDialog(QDialog):
                     skipped.append(stem)
                     self._progress_signal.emit(int((i + 1) * 100 / total))
                     continue
+
                 try:
                     _install_from_zip(self._bundle_zip, entry, lib_dir)
                     installed.append(stem)
                 except Exception as e:
                     failed.append(f"{stem} ({e})")
+
                 self._status_signal.emit(f"{headline}: {stem}")
                 self._progress_signal.emit(int((i + 1) * 100 / total))
 
             parts = []
             if installed:
                 parts.append(f"installed/updated {len(installed)}")
+
             if skipped:
                 parts.append(f"{len(skipped)} already current")
+
             if failed:
                 parts.append(f"{len(failed)} failed")
-            self._batch_done.emit("Done - " + ", ".join(parts) if parts else "Nothing to do.")
+
+            self._batch_done.emit("Done: " + ", ".join(parts) if parts else "Nothing to do.")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -815,10 +838,10 @@ class LibraryManagerDialog(QDialog):
         self._refresh_installed()
         if self._index:
             self._populate_browse(self._index)
+
         self._update_install_btn()
 
     def _on_install_done(self, stem: str, success: bool, message: str):
-        # retained for single-item compatibility; batch path uses _on_batch_done
         self.install_btn.setEnabled(True)
         if success:
             self._on_status(f"Installed {message}")
@@ -828,8 +851,6 @@ class LibraryManagerDialog(QDialog):
         else:
             self._on_status(f"Error: {message}")
             QMessageBox.critical(self, "Install Error", message)
-
-    # ------------------------------------------------------------- signals
 
     def _on_status(self, msg: str):
         self.status_label.setText(msg)

@@ -13,12 +13,16 @@
 # limitations under the License.
 
 from .common import *
+from .textio import read_text, BinaryFileError, py_offset
+from .file_watch import disk_stamp
 
-class FoldedSection:
-    def __init__(self, start_line, end_line, content):
-        self.start_line = start_line
-        self.end_line = end_line
-        self.content = content
+DEFAULT_FONT_SIZE = 10
+
+_PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
+_CLOSERS = ")]}"
+_QUOTES = "\"'"
+_PAIR_BEFORE = ")]},;"
+
 
 class CodeEditorWindow(Qutepart):
     def __init__(self, *args):
@@ -34,8 +38,6 @@ class CodeEditorWindow(Qutepart):
 
         try:
             import json as _j
-            # Was dirname(dirname(__file__)), one level above the package,
-            # which is a different file from the one Settings uses.
             from .app import CONFIG_FILE as _p
             if os.path.exists(_p):
                 with open(_p, encoding='utf-8') as _f:
@@ -44,9 +46,8 @@ class CodeEditorWindow(Qutepart):
                 self.zoom_level = 10
         except Exception:
             self.zoom_level = 10
-        self.set_zoom_font()
 
-        self.folded_sections = []
+        self.set_zoom_font()
 
         self.installEventFilter(self)
 
@@ -60,67 +61,78 @@ class CodeEditorWindow(Qutepart):
         self.zoom_out_action.triggered.connect(self.zoom_out)
         self.addAction(self.zoom_out_action)
 
-        # Toggle comment: Ctrl+/ (Cmd+/ on macOS). QKeySequence maps
-        # the "Ctrl" portable modifier to Cmd on macOS automatically.
+        self.zoom_reset_action = QAction("Reset Zoom", self)
+        self.zoom_reset_action.setShortcut(QKeySequence("Ctrl+0"))
+        self.zoom_reset_action.triggered.connect(self.zoom_reset)
+        self.addAction(self.zoom_reset_action)
+
         self.comment_action = QAction("Toggle Comment", self)
         self.comment_action.setShortcut(QKeySequence("Ctrl+/"))
         self.comment_action.triggered.connect(self.toggle_block_comment)
         self.addAction(self.comment_action)
 
-        # Increase indent: Ctrl+] (Cmd+] on macOS)
         self.indent_action = QAction("Indent", self)
         self.indent_action.setShortcut(QKeySequence("Ctrl+]"))
         self.indent_action.triggered.connect(self.increase_indent)
         self.addAction(self.indent_action)
 
-        # Decrease indent: Ctrl+[ (Cmd+[ on macOS)
         self.dedent_action = QAction("Unindent", self)
         self.dedent_action.setShortcut(QKeySequence("Ctrl+["))
         self.dedent_action.triggered.connect(self.decrease_indent)
         self.addAction(self.dedent_action)
 
+        self.fold_all_action = QAction("Fold All", self)
+        self.fold_all_action.setShortcut(QKeySequence("Ctrl+Alt+F"))
+        self.fold_all_action.triggered.connect(lambda: self._fold_call("fold_all"))
+        self.addAction(self.fold_all_action)
 
+        self.unfold_all_action = QAction("Unfold All", self)
+        self.unfold_all_action.setShortcut(QKeySequence("Ctrl+Alt+U"))
+        self.unfold_all_action.triggered.connect(lambda: self._fold_call("unfold_all"))
+        self.addAction(self.unfold_all_action)
 
     def eventFilter(self, obj, event):
         try:
             if event.type() == QEvent.Type.KeyPress:
-                # Read the live modifier state off the event. A manual
-                # ctrl_pressed flag sticks whenever the editor misses the
-                # KeyRelease (Ctrl+click elsewhere, Ctrl+Tab, app switch),
-                # after which plain f, r, + and - stopped typing entirely.
                 ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
                 if not ctrl:
                     pass
-                elif event.key() == Qt.Key.Key_F:
+                elif event.key() == Qt.Key.Key_M:
+                    if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+                        return False
+
                     if hasattr(self, 'toggle_code_folding'):
                         self.toggle_code_folding()
+
                     return True
                 elif event.key() == Qt.Key.Key_R:
                     if hasattr(self, 'toggle_block_comment'):
                         self.toggle_block_comment()
+
                     return True
                 elif event.key() == Qt.Key.Key_Plus:
                     if hasattr(self, 'zoom_in'):
                         self.zoom_in()
+
                     return True
                 elif event.key() == Qt.Key.Key_Minus:
                     if hasattr(self, 'zoom_out'):
                         self.zoom_out()
+
                     return True
         except Exception as e:
             print(f"Error encountered in eventFilter: {e}")
+
         return super(CodeEditorWindow, self).eventFilter(obj, event)
 
     def set_zoom_font(self):
         font = self.font()
-        font.setPointSize(self.zoom_level)
+        set_ui_points(font, self.zoom_level)
         self.setFont(font)
 
     def _save_font_size(self):
         try:
             import json as _j
-            # Was dirname(dirname(__file__)), one level above the package,
-            # which is a different file from the one Settings uses.
             from .app import CONFIG_FILE as _p
             os.makedirs(os.path.dirname(_p), exist_ok=True)
             if os.path.exists(_p):
@@ -128,12 +140,14 @@ class CodeEditorWindow(Qutepart):
                     cfg = _j.load(_f)
             else:
                 cfg = {}
+
             cfg.setdefault("editor", {})["font_size"] = self.zoom_level
             _tmp = _p + ".tmp"
             with open(_tmp, "w", encoding='utf-8') as _f:
                 _j.dump(cfg, _f, indent=2)
                 _f.flush()
                 os.fsync(_f.fileno())
+
             os.replace(_tmp, _p)
         except Exception:
             pass
@@ -146,6 +160,10 @@ class CodeEditorWindow(Qutepart):
         self.zoom_level = max(1, self.zoom_level - 1)
         self._apply_zoom_globally()
 
+    def zoom_reset(self):
+        self.zoom_level = DEFAULT_FONT_SIZE
+        self._apply_zoom_globally()
+
     def _apply_zoom_globally(self):
         """Apply zoom_level to ALL open editor tabs, then save."""
         self._save_font_size()
@@ -154,191 +172,332 @@ class CodeEditorWindow(Qutepart):
             if hasattr(w, 'apply_font_size_to_all_tabs'):
                 w.apply_font_size_to_all_tabs(self.zoom_level)
                 return
+
             w = w.parent()
+
         self.set_zoom_font()
 
-    def fold_selected_text(self):
-        cursor = self.textCursor()
-        
-        if cursor.hasSelection():
-            start_pos = cursor.selectionStart()
-            end_pos = cursor.selectionEnd()
+    def apply_view_settings(self, settings):
+        """Word wrap and visible whitespace, from the editor settings."""
+        wrap = bool(settings.get("word_wrap", False))
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth if wrap
+                             else QPlainTextEdit.LineWrapMode.NoWrap)
+        self.drawAnyWhitespace = bool(settings.get("show_whitespace", False))
+        self.viewport().update()
 
-            start_block = self.document().findBlock(start_pos)
-            end_block = self.document().findBlock(end_pos)
+    # These write through a cursor, so switch them off when read only.
+    _EDIT_ACTIONS = ("increaseIndentAction", "decreaseIndentAction", "autoIndentLineAction",
+                     "indentWithSpaceAction", "unIndentWithSpaceAction", "undoAction",
+                     "redoAction", "moveLineUpAction", "moveLineDownAction", "deleteLineAction",
+                     "cutLineAction", "pasteLineAction", "duplicateLineAction",
+                     "invokeCompletionAction", "comment_action", "indent_action",
+                     "dedent_action")
 
-            start_line = start_block.blockNumber()
-            end_line = end_block.blockNumber()
+    def setReadOnly(self, on):
+        super(CodeEditorWindow, self).setReadOnly(on)
+        for name in self._EDIT_ACTIONS:
+            action = getattr(self, name, None)
+            if action is not None:
+                action.setEnabled(not on)
 
-            selected_text = cursor.selectedText()
-            first_line = start_block.text().strip()
-
-            cursor.removeSelectedText()
-            cursor.insertText(f"// {first_line}\n... FOLDED ...")
-
-            fold = FoldedSection(start_line, end_line, selected_text)
-            self.folded_sections.append(fold)
+    def _fold_call(self, method):
+        mgr = getattr(self, "_fold_manager", None)
+        if mgr is not None:
+            getattr(mgr, method)()
 
     def toggle_code_folding(self):
+        self._fold_call("toggle_at_cursor")
+
+    def keyPressEvent(self, event):
+        if self.isReadOnly():
+            QPlainTextEdit.keyPressEvent(self, event)
+            return
+
+        try:
+            handled = self._pair_key(event)
+        except Exception:
+            handled = False
+
+        if not handled:
+            super(CodeEditorWindow, self).keyPressEvent(event)
+
+    def _pair_key(self, event):
+        """Auto close, step over and paired delete."""
+        if self.isReadOnly() or self.overwriteMode():
+            return False
+
+        if getattr(self, "_vim", None) is not None:
+            return False
+
+        rect = getattr(self, "_rectangularSelection", None)
+        if rect is not None and rect.isActive():
+            return False
+
         cursor = self.textCursor()
-        current_block = cursor.block()
-        current_line_text = current_block.text().strip()
+        line = cursor.block().text()
+        col = py_offset(line, cursor.positionInBlock())
+        nxt = line[col] if col < len(line) else ""
+        prev = line[col - 1] if col > 0 else ""
 
-        if "... FOLDED ..." in current_line_text:
-            self.unfold_at_cursor()
-        elif cursor.hasSelection():
-            self.fold_selected_text()
-
-    def unfold_at_cursor(self):
-        cursor = self.textCursor()
-        current_block = cursor.block()
-        current_line = current_block.blockNumber()
-
-        folded_section = next((fold for fold in self.folded_sections if fold.start_line <= current_line and fold.end_line >= current_line), None)
-
-        if folded_section:
-            cursor.setPosition(current_block.position())
-
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfLine)
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfLine, QTextCursor.MoveMode.KeepAnchor)
-
-            if cursor.selectedText() == "... FOLDED ...":
+        if event.key() == Qt.Key.Key_Backspace:
+            plain = event.modifiers() == Qt.KeyboardModifier.NoModifier
+            if plain and not cursor.hasSelection() and prev in _PAIRS and nxt == _PAIRS[prev]:
+                cursor.setPosition(cursor.position() - 1)
+                cursor.setPosition(cursor.position() + 2, QTextCursor.MoveMode.KeepAnchor)
                 cursor.removeSelectedText()
+                self.setTextCursor(cursor)
+                return True
 
-                cursor.movePosition(QTextCursor.MoveOperation.Up, QTextCursor.MoveMode.KeepAnchor)
-                cursor.removeSelectedText()
+            return False
 
-                cursor.insertText(folded_section.content)
+        ch = event.text()
+        if len(ch) != 1 or (ch not in _PAIRS and ch not in _CLOSERS):
+            return False
 
-                self.folded_sections.remove(folded_section)
+        if cursor.hasSelection():
+            if ch not in _PAIRS:
+                return False
+
+            start = cursor.selectionStart()
+            end = cursor.selectionEnd()
+            inner = cursor.selectedText()
+            cursor.insertText(ch + inner + _PAIRS[ch])
+            cursor.setPosition(start + 1)
+            cursor.setPosition(end + 1, QTextCursor.MoveMode.KeepAnchor)
+            self.setTextCursor(cursor)
+            return True
+
+        if nxt == ch and (ch in _CLOSERS or ch in _QUOTES):
+            cursor.movePosition(QTextCursor.MoveOperation.Right)
+            self.setTextCursor(cursor)
+            return True
+
+        if ch not in _PAIRS:
+            return False
+
+        if nxt and not (nxt.isspace() or nxt in _PAIR_BEFORE):
+            return False
+
+        if ch in _QUOTES and (prev == "\\" or prev == ch or prev.isalnum() or prev == "_"):
+            return False
+
+        # One insert, so undo never leaves half the pair.
+        if not nxt and ch in self._indenter.triggerCharacters():
+            with self:
+                cursor.insertText(ch)
+                try:
+                    self._indenter.autoIndentBlock(cursor.block(), ch)
+                except Exception:
+                    pass
+
+                cursor.insertText(_PAIRS[ch])
+        else:
+            cursor.insertText(ch + _PAIRS[ch])
+
+        cursor.movePosition(QTextCursor.MoveOperation.Left)
+        self.setTextCursor(cursor)
+        self._lastKeyPressProcessedByParent = True
+        return True
+
+    def keyReleaseEvent(self, event):
+        super(CodeEditorWindow, self).keyReleaseEvent(event)
+        # A dot or a space can start completion of members or module names.
+        if event.text() in (".", " ") and self._completer is not None \
+                and self._lastKeyPressProcessedByParent \
+                and self._completer._contextWords() is not None:
+            try:
+                self._completer.invokeCompletionIfAvailable()
+            except Exception:
+                pass
+
+    def paintEvent(self, event):
+        super(CodeEditorWindow, self).paintEvent(event)
+        mgr = getattr(self, "_fold_manager", None)
+        if mgr is not None:
+            mgr.paint_markers()
 
     def toggle_block_comment(self):
-        cursor = self.textCursor()
+        if self.isReadOnly():
+            return
 
-        # Expand to whole lines covering the selection (or the current line).
+        cursor = self.textCursor()
+        had_selection = cursor.hasSelection()
         start = cursor.selectionStart()
         end = cursor.selectionEnd()
-        had_selection = cursor.hasSelection()
-
-        cursor.setPosition(start)
-        cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
-        cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
-
-        # Qt uses U+2029 (paragraph separator) between lines in selectedText().
-        lines = cursor.selectedText().split('\u2029')
-
-        # Only consider non-blank lines when deciding toggle direction.
-        code_lines = [ln for ln in lines if ln.strip()]
-        all_commented = bool(code_lines) and all(
-            ln.lstrip().startswith("#") for ln in code_lines
-        )
-
-        new_lines = []
-        for ln in lines:
-            if all_commented:
-                # Remove the first "#" after any leading whitespace.
-                indent = ln[:len(ln) - len(ln.lstrip())]
-                body = ln[len(indent):]
-                if body.startswith("# "):
-                    body = body[2:]
-                elif body.startswith("#"):
-                    body = body[1:]
-                new_lines.append(indent + body)
-            else:
-                if ln.strip():
-                    indent = ln[:len(ln) - len(ln.lstrip())]
-                    new_lines.append(indent + "# " + ln[len(indent):])
-                else:
-                    new_lines.append(ln)  # leave blank lines untouched
 
         cursor.beginEditBlock()
-        cursor.insertText('\n'.join(new_lines))
-        cursor.endEditBlock()
+        try:
+            cursor.setPosition(start)
+            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+            block_start = cursor.position()
+            # A selection ending at the start of a line does not take that line.
+            cursor.setPosition(end)
+            if had_selection and end > start and cursor.atBlockStart():
+                cursor.movePosition(QTextCursor.MoveOperation.Left)
 
-        # Reselect the affected block so repeated presses keep working.
-        if had_selection:
-            new_end = cursor.position()
-            cursor.setPosition(new_end - len('\n'.join(new_lines)))
-            cursor.setPosition(new_end, QTextCursor.MoveMode.KeepAnchor)
-            self.setTextCursor(cursor)
+            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+            block_end = cursor.position()
+            cursor.setPosition(block_start)
+            cursor.setPosition(block_end, QTextCursor.MoveMode.KeepAnchor)
+
+            # selectedText() separates lines with U+2029.
+            lines = cursor.selectedText().split('\u2029')
+
+            code_lines = [ln for ln in lines if ln.strip()]
+            all_commented = bool(code_lines) and all(
+                ln.lstrip().startswith("#") for ln in code_lines
+            )
+
+            new_lines = []
+            for ln in lines:
+                indent = ln[:len(ln) - len(ln.lstrip())]
+                body = ln[len(indent):]
+                if all_commented:
+                    if body.startswith("# "):
+                        body = body[2:]
+                    elif body.startswith("#"):
+                        body = body[1:]
+
+                    new_lines.append(indent + body)
+                elif ln.strip():
+                    new_lines.append(indent + "# " + body)
+                else:
+                    new_lines.append(ln)
+
+            new_text = '\n'.join(new_lines)
+            cursor.insertText(new_text)
+
+            if had_selection:
+                new_end = cursor.position()
+                cursor.setPosition(new_end - len(new_text.encode("utf-16-le")) // 2)
+                cursor.setPosition(new_end, QTextCursor.MoveMode.KeepAnchor)
+                self.setTextCursor(cursor)
+        finally:
+            cursor.endEditBlock()
 
     def increase_indent(self):
-        """Ctrl+] : indent the current line or selection one level."""
+        """Indent the current line or selection one level."""
         cursor = self.textCursor()
         if not cursor.hasSelection():
             cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
             cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock,
                                 QTextCursor.MoveMode.KeepAnchor)
             self.setTextCursor(cursor)
+
         self._indenter.onChangeSelectedBlocksIndent(increase=True)
 
     def decrease_indent(self):
-        """Ctrl+[ : unindent the current line or selection one level."""
+        """Unindent the current line or selection one level."""
         cursor = self.textCursor()
         if not cursor.hasSelection():
             cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
             cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock,
                                 QTextCursor.MoveMode.KeepAnchor)
             self.setTextCursor(cursor)
+
         self._indenter.onChangeSelectedBlocksIndent(increase=False)
 
+
 class EditorWidget(QWidget):
-    
+
+    autosaved = Signal()
+
     def __init__(self, parent=None):
         super(EditorWidget, self).__init__(parent)
-        
+
         self.layout = QVBoxLayout(self)
         self.layout.setContentsMargins(10, 10, 10, 10)
         self.layout.setSpacing(0)
-        
+
         self.vimModeIndication = QLabel()
         self.vimModeIndication.setAutoFillBackground(True)
         self.layout.addWidget(self.vimModeIndication)
-        
+
         self.qpart = CodeEditorWindow()
-        # Read from config rather than hardcoding, so the Settings dialog's
-        # vim_mode checkbox is not decoration on newly created tabs.
         try:
             from .app import _load_config as _lc
             _ed = _lc().get("editor", {})
             self.qpart.vimModeEnabled  = bool(_ed.get("vim_mode", False))
             self.qpart.indentWidth     = int(_ed.get("tab_width", 4))
             self.qpart.completionEnabled = bool(_ed.get("autocomplete", True))
+            self.qpart.apply_view_settings(_ed)
             if not _ed.get("line_numbers", True) and self.qpart._margins:
                 self.qpart._margins[0].setVisible(False)
                 self.qpart.updateViewport()
         except Exception:
             self.qpart.vimModeEnabled = False
+
+        self.qpart.completionThreshold = 2
+        if self.qpart._completer is not None:
+            self.qpart._completer.setContextProvider(self._completion_words)
+
         self.layout.addWidget(self.qpart)
+
+        from .folding import FoldManager
+        self.fold_manager = FoldManager(self.qpart)
+        self.qpart._fold_manager = self.fold_manager
 
         self.qpart.vimModeIndicationChanged.connect(self.onVimModeChanged)
         self.qpart.textChanged.connect(self.on_content_changed)
 
-        # Double-click-a-word highlights every occurrence (like Mu/VS Code).
-        # We own both the error highlight and the word highlight here, because
-        # qutepart's setExtraSelections replaces the whole list with one shared
-        # format. _error_line holds the current red error line (or None); word
-        # matches are recomputed on selection change and rendered together.
-        self._error_line = None         # 1-based line number, or None
+        # Combined here since setExtraSelections replaces the whole list.
+        self._error_line = None
         self._debug_line = None
         self.qpart.textChanged.connect(self._render_extra_selections)
         self._word_match_re = None
         self.qpart.selectionChanged.connect(self._on_selection_changed)
 
-        self._modified = False 
+        self._modified = False
         self.current_file = None
 
         self.autosave_timer = QTimer(self)
-        self.autosave_timer.timeout.connect(self.autosave) 
-        self.autosave_interval = 300000
-        self.autosave_timer.start(self.autosave_interval)
+        self.autosave_timer.timeout.connect(self.autosave)
+        try:
+            minutes = _lc().get("editor", {}).get("autosave_minutes", 5)
+        except Exception:
+            minutes = 5
+
+        self.set_autosave_minutes(minutes)
+
+    def set_autosave_minutes(self, minutes):
+        """Apply the auto save period. Zero turns it off."""
+        try:
+            minutes = max(0, min(60, int(minutes)))
+        except (TypeError, ValueError):
+            minutes = 5
+
+        self.autosave_interval = minutes * 60000
+        self.autosave_timer.stop()
+        if self.autosave_interval:
+            self.autosave_timer.start(self.autosave_interval)
+
+    def disk_changed(self):
+        """True when the file on disk changed since this tab last saw it."""
+        if not self.current_file:
+            return False
+
+        known = getattr(self, "_disk_stamp", None)
+        now = disk_stamp(self.current_file)
+        return known is not None and now is not None and now != known
+
+    def _completion_words(self):
+        path = self.current_file
+        if path and not path.lower().endswith(".py"):
+            return None
+
+        from . import completion
+        cursor = self.qpart.textCursor()
+        line = cursor.block().text()
+        prefix = line[:py_offset(line, cursor.positionInBlock())]
+        board_id, dirs = completion.host_context(path)
+        return completion.complete(self.qpart.toPlainText(), cursor.blockNumber(),
+                                   prefix, board_id, dirs)
 
     def is_Modified(self):
-        return self._modified 
+        return self._modified
 
     def on_content_changed(self):
-        self._modified = True 
+        self._modified = True
 
     def onVimModeChanged(self, color, text):
         if color is not None:
@@ -348,16 +507,19 @@ class EditorWidget(QWidget):
             self.vimModeIndication.setText(text)
 
     def openFile(self, filepath):
+        """Load a file. Returns False for binary or unreadable files."""
         if os.path.isdir(filepath):
-            return
+            return False
 
         try:
             try:
-                with open(filepath, 'r', encoding='utf-8') as file:
-                    content = file.read()
-            except UnicodeDecodeError:
-                with open(filepath, 'r', encoding='utf-8', errors='replace') as file:
-                    content = file.read()
+                content, self._text_format = read_text(filepath)
+            except BinaryFileError:
+                QMessageBox.information(
+                    self, "Binary File",
+                    f"{os.path.basename(filepath)} looks like a binary file, so it "
+                    "was not opened as text. Editing it here would corrupt it.")
+                return False
 
             self.qpart.setPlainText(content)
 
@@ -366,36 +528,39 @@ class EditorWidget(QWidget):
                 syntax_path = filepath
                 if filepath.lower().endswith('.rova'):
                     syntax_path = filepath[:-5] + '.cpp'
+
                 self.qpart.detectSyntax(sourceFilePath=syntax_path, firstLine=firstLine)
             except Exception:
                 pass
 
             self.current_file = filepath
+            self._disk_stamp = disk_stamp(filepath)
             self._modified = False
+            return True
 
-        except IOError as e:
-            print(f"Error opening the file: {e}")
+        except OSError as e:
+            logging.warning(f"Error opening file '{filepath}': {e}")
         except Exception as e:
-            print(f"Error opening file '{filepath}': {e}")
+            logging.warning(f"Error opening file '{filepath}': {e}")
+
+        return False
 
     def on_save(self):
         self._modified = False
 
     def _on_selection_changed(self):
-        """When the user double-clicks (or selects) a single whole word,
-        highlight every occurrence of it. Clears when the selection is empty
-        or spans something that isn't a single identifier."""
+        """Highlight every occurrence of a selected word."""
         import re as _re
         from PySide6.QtGui import QColor, QTextCharFormat
 
         cursor = self.qpart.textCursor()
         sel = cursor.selectedText()
 
-        # Only react to a single-word selection (letters/digits/underscore).
         if sel and _re.fullmatch(r"[A-Za-z_]\w*", sel):
             self._word_match_re = _re.compile(r"\b" + _re.escape(sel) + r"\b")
         else:
             self._word_match_re = None
+
         self._render_extra_selections()
 
     _F_WORD  = "#3a4a2a"    # subtle olive, like Mu
@@ -403,22 +568,15 @@ class EditorWidget(QWidget):
     _F_ERROR = "#3d1a1a"    # red error line
 
     def _sel_for_line(self, line_number: int):
-        """(absolutePosition, length) for a 1-based line, or None."""
+        """Position and length of a one based line, or None."""
         block = self.qpart.document().findBlockByLineNumber(line_number - 1)
         if not block.isValid():
             return None
+
         return block.position(), max(block.length() - 1, 1)
 
     def _render_extra_selections(self):
-        """Paint word matches, the debug line and the error line together.
-
-        qutepart's setExtraSelections() applies one shared
-        _userExtraSelectionFormat to every selection, so routing all three
-        through it made whichever type won the priority test recolour the
-        others. Build the ExtraSelection objects directly instead, each with
-        its own format, and let qutepart compose them with its current-line
-        and bracket selections.
-        """
+        """Draw word matches, the debug line and the error line."""
         from PySide6.QtGui import QColor, QTextCharFormat
         from PySide6.QtWidgets import QTextEdit
 
@@ -432,8 +590,10 @@ class EditorWidget(QWidget):
             fmt.setBackground(QColor(colour))
             if fg:
                 fmt.setForeground(QColor(fg))
+
             if full_width:
                 fmt.setProperty(QTextCharFormat.Property.FullWidthSelection, True)
+
             sel.format = fmt
             return sel
 
@@ -443,12 +603,11 @@ class EditorWidget(QWidget):
             for m in self._word_match_re.finditer(text):
                 out.append(make(m.start(), m.end() - m.start(), self._F_WORD))
 
-        # Line numbers, not absolute offsets: offsets captured earlier go
-        # stale after any edit and produced setPosition out-of-range warnings.
         if self._debug_line:
             sel = self._sel_for_line(self._debug_line)
             if sel:
                 out.append(make(*sel, self._F_DEBUG, "#58a6ff", True))
+
         if self._error_line:
             sel = self._sel_for_line(self._error_line)
             if sel:
@@ -464,7 +623,7 @@ class EditorWidget(QWidget):
                  for s in out])
 
     def set_debug_line(self, line_number):
-        """Show or clear the blue executing-line bar. None clears it."""
+        """Show the blue executing line bar, or clear it with None."""
         self._debug_line = line_number
         self._render_extra_selections()
 
@@ -474,6 +633,7 @@ class EditorWidget(QWidget):
         block = doc.findBlockByLineNumber(line_number - 1)
         if not block.isValid():
             return
+
         start = block.position()
         self._error_line = line_number
         self._render_extra_selections()
@@ -493,6 +653,7 @@ class EditorWidget(QWidget):
         block = doc.findBlockByLineNumber(line_number - 1)
         if not block.isValid():
             return
+
         start = block.position()
         self._debug_line = line_number
         self._render_extra_selections()
@@ -513,47 +674,35 @@ class EditorWidget(QWidget):
         self.qpart.setPlainText(text)
 
     def autosave(self):
-        if self.is_Modified() and self.current_file:
-            self.saveFile()
+        if not (self.is_Modified() and self.current_file):
+            return
+
+        # Never autosave over a change made by another program.
+        if self.disk_changed():
+            return
+
+        # Never autosave onto CIRCUITPY, every write reloads the board.
+        try:
+            from .circuitpython_mode import detect_circuitpy
+            drive = detect_circuitpy()
+            if drive:
+                d = os.path.normcase(os.path.abspath(drive))
+                f = os.path.normcase(os.path.abspath(self.current_file))
+                if f == d or f.startswith(d + os.sep):
+                    return
+        except Exception:
+            return
+
+        self.saveFile()
+        if not self._modified:
+            self.autosaved.emit()
 
     def saveFile(self):
         try:
             from .circuitpython_mode import safe_write
             safe_write(self.current_file, self.get_text())
-            self._modified = False  # Reset the modified flag
+            self._disk_stamp = disk_stamp(self.current_file)
+            self._modified = False
         except Exception:
-            # File may be gone or unwritable (e.g. board ejected mid-edit).
-            # Leave _modified set so a later manual save can still recover it.
+            # Stay modified so a manual save can retry.
             pass
-
-class EditorTabWidget(QTabWidget):
-    def __init__(self, parent=None):
-        super(EditorTabWidget, self).__init__(parent)
-        self.setTabsClosable(True)
-        self.tabCloseRequested.connect(self.removeTab)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.customContextMenuRequested.connect(self.show_tab_context_menu)
-
-    def open_file_in_new_tab(self, filepath):
-        editor_widget = EditorWidget()
-        editor_widget.qpart.load_file(filepath)  # Assuming load_file method in EditorWidget for Qutepart
-        filename = os.path.basename(filepath)
-        index = self.addTab(editor_widget, filename)
-        self.setCurrentIndex(index)
-
-    def show_tab_context_menu(self, position):
-        index = self.tabBar().tabAt(position)
-        if index == -1:  # No tab under the cursor
-            return
-
-        context_menu = QMenu(self)
-        rename_action = context_menu.addAction("Rename Tab")
-        action = context_menu.exec_(self.tabBar().mapToGlobal(position))
-
-        if action == rename_action:
-            self.rename_tab(index)
-
-    def rename_tab(self, index):
-        new_name, ok = QInputDialog.getText(self, "Rename Tab", "New Name:")
-        if ok and new_name:
-            self.setTabText(index, new_name)

@@ -27,30 +27,26 @@ IDE_ROOT = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 
 
 def _user_data_dir() -> str:
-    """Per-user writable directory for config, state and custom snippets.
-
-    IDE_ROOT is inside the app bundle once frozen. On macOS writing there
-    breaks the code signature and is blocked outright under app translocation,
-    so every setting change was silently discarded in the shipped build.
-    """
+    """Writable per user folder for config, state and snippets."""
     try:
         from PySide6.QtCore import QStandardPaths
-        # GenericDataLocation, not AppDataLocation: the latter appends
-        # QApplication.applicationName(), which is unset at import time and
-        # would make the path depend on how the app was launched.
+        # GenericDataLocation, since the app name is not set yet at import.
         base = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.GenericDataLocation)
     except Exception:
         base = ""
+
     if not base:
         base = os.path.join(os.path.expanduser("~"), ".rvcircuitstudio")
     else:
         base = os.path.join(base, "RV Circuit Studio")
+
     try:
         os.makedirs(base, exist_ok=True)
     except OSError:
         base = os.path.join(os.path.expanduser("~"), ".rvcircuitstudio")
         os.makedirs(base, exist_ok=True)
+
     return base
 
 
@@ -59,10 +55,11 @@ BUNDLED_DATA_DIR = os.path.join(IDE_ROOT, "data")
 
 
 def _migrate_legacy(name: str):
-    """Copy a file from the old in-package location once, if present."""
+    """Copy a file from the old package location once, if present."""
     new = os.path.join(USER_DATA_DIR, name)
     if os.path.exists(new):
         return
+
     for old_dir in (BUNDLED_DATA_DIR,
                     os.path.join(os.path.dirname(IDE_ROOT), "data")):
         old = os.path.join(old_dir, name)
@@ -72,6 +69,7 @@ def _migrate_legacy(name: str):
                 shutil.copyfile(old, new)
             except OSError:
                 pass
+
             return
 
 
@@ -80,8 +78,7 @@ for _f in ("circuit_studio_config.json", "circuit_studio_state.json",
     _migrate_legacy(_f)
 
 
-# Set to the real registered family name once the bundled font loads at
-# startup. Other modules read this so they request a name Qt actually has.
+# Replaced with the registered family name once the bundled font loads.
 MONO_FONT_FAMILY = "JetBrains Mono NL"
 DATA_DIR  = USER_DATA_DIR
 CONFIG_FILE = os.path.join(DATA_DIR, "circuit_studio_config.json")
@@ -90,29 +87,28 @@ SNIPPETS_FILE = os.path.join(DATA_DIR, "snippets.json")
 
 
 def _find_bundled_snippets() -> str:
-    """Locate the read-only default snippets.
-
-    Under PyInstaller the add-data flag puts this at
-    _MEIPASS/rvcircuit_studio/snippets.json, while icons and font land at the
-    _MEIPASS root, so both layouts have to be checked.
-    """
+    """Path of the read only default snippets, in source and frozen builds."""
     here = os.path.dirname(os.path.abspath(__file__))
     for cand in (os.path.join(IDE_ROOT, "rvcircuit_studio", "snippets.json"),
                  os.path.join(IDE_ROOT, "snippets.json"),
                  os.path.join(here, "snippets.json")):
         if os.path.exists(cand):
             return cand
+
     return os.path.join(here, "snippets.json")
 
 
 BUNDLED_SNIPPETS = _find_bundled_snippets()
 
+
 def get_ide_root():
     return IDE_ROOT
+
 
 def get_data_dir():
     os.makedirs(DATA_DIR, exist_ok=True)
     return DATA_DIR
+
 
 def _load_config():
     if os.path.exists(CONFIG_FILE):
@@ -121,7 +117,9 @@ def _load_config():
                 return json.load(f)
         except Exception:
             pass
+
     return {}
+
 
 def _save_config(config):
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -131,12 +129,36 @@ def _save_config(config):
             json.dump(config, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
+
         os.replace(tmp_path, CONFIG_FILE)
     except Exception:
         try:
             os.remove(tmp_path)
         except OSError:
             pass
+
+
+def _not_a_project(path: str) -> bool:
+    """Home, Documents, Desktop and drive roots are never restored as a project."""
+    if not path:
+        return True
+
+    from PySide6.QtCore import QStandardPaths
+    home = os.path.expanduser("~")
+    places = {home, os.path.join(home, "Documents"), os.path.join(home, "Desktop")}
+    for loc in (QStandardPaths.StandardLocation.DocumentsLocation,
+                QStandardPaths.StandardLocation.DesktopLocation,
+                QStandardPaths.StandardLocation.HomeLocation):
+        p = QStandardPaths.writableLocation(loc)
+        if p:
+            places.add(p)
+
+    norm = os.path.normcase(os.path.normpath(path))
+    if os.path.dirname(norm) == norm:
+        return True
+
+    return any(norm == os.path.normcase(os.path.normpath(p)) for p in places)
+
 
 def _load_or_setup(app):
     config = _load_config()
@@ -147,11 +169,9 @@ def _load_or_setup(app):
         QMessageBox.information(
             None,
             "Welcome to RV Circuit Studio",
-            "Pick a folder to keep backups of your code.\n\n"
-            "Your code runs on the board (CIRCUITPY drive).\n"
-            "Every time you hit Run, a copy is backed up\n"
-            "here automatically.\n\n"
-            "You can change this in Settings."
+            "Pick a folder for your projects. Each time you press Run,\n"
+            "a copy of the code is kept there.\n\n"
+            "You can change it later in Settings."
         )
         workspace = QFileDialog.getExistingDirectory(
             None,
@@ -159,64 +179,117 @@ def _load_or_setup(app):
         )
         if not workspace:
             workspace = os.path.join(os.path.expanduser("~"), "CircuitStudioBackups")
+
         os.makedirs(workspace, exist_ok=True)
         config["workspace_directory"] = workspace
         config["last_project_directory"] = workspace
         _save_config(config)
 
     last_dir = config.get("last_project_directory", "").strip()
-    if last_dir and os.path.isdir(last_dir) and config.get("restore_last", True):
+    if (last_dir and os.path.isdir(last_dir) and not _not_a_project(last_dir)
+            and config.get("restore_last", True)):
         return last_dir
 
     config["last_project_directory"] = workspace
     _save_config(config)
     return workspace
 
+
+def _draw_snake(p, line, back):
+    from PySide6.QtGui import QPainterPath, QPen
+    from PySide6.QtCore import QPointF
+
+    body = QPainterPath()
+    body.moveTo(474, 98)
+    body.cubicTo(548, 58, 676, 82, 662, 150)
+    body.cubicTo(650, 206, 474, 170, 466, 234)
+    body.cubicTo(459, 290, 600, 264, 724, 296)
+
+    round_cap = Qt.PenCapStyle.RoundCap
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(line, 38, Qt.PenStyle.SolidLine, round_cap))
+    p.drawPath(body)
+    p.setPen(QPen(back, 32, Qt.PenStyle.SolidLine, round_cap))
+    p.drawPath(body)
+
+    p.setPen(QPen(line, 3, Qt.PenStyle.SolidLine, round_cap))
+    tongue = QPainterPath()
+    tongue.moveTo(426, 110)
+    tongue.lineTo(404, 113)
+    tongue.lineTo(393, 104)
+    tongue.moveTo(404, 113)
+    tongue.lineTo(393, 122)
+    p.drawPath(tongue)
+
+    p.setBrush(back)
+    p.save()
+    p.translate(456, 104)
+    p.rotate(-12)
+    p.drawEllipse(QPointF(0, 0), 33, 23)
+    p.restore()
+
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(CS_SUCCESS))
+    p.drawEllipse(QPointF(446, 97), 4, 4)
+
+
 def _create_splash():
     from PySide6.QtGui import QPainter, QLinearGradient
     from PySide6.QtCore import QRect
+    from ._version import __version__
 
-    W, H = 480, 280
+    W, H = 680, 400
+    left = 48
+    back = QColor(CS_BG_DEEP)
     pix = QPixmap(W, H)
-    pix.fill(QColor("#0D1117"))
+    pix.fill(back)
 
     p = QPainter(pix)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-    grad = QLinearGradient(0, 0, W, 0)
-    grad.setColorAt(0.0, QColor("#238636"))
-    grad.setColorAt(0.5, QColor("#58A6FF"))
-    grad.setColorAt(1.0, QColor("#238636"))
-    p.fillRect(0, 0, W, 3, grad)
+    _draw_snake(p, QColor("#484F58"), back)
 
-    title_font = QFont(MONO_FONT_FAMILY, 28, QFont.Weight.Bold)
+    for name in ("rovari_logo.svg", "rovari_logo.png"):
+        logo_path = os.path.join(IDE_ROOT, "icons", name)
+        if os.path.exists(logo_path):
+            p.drawPixmap(left, 56, QIcon(logo_path).pixmap(92, 63))
+            break
+
+    title_font = QFont()
+    title_font.setPixelSize(42)
+    title_font.setWeight(QFont.Weight.DemiBold)
     p.setFont(title_font)
-    p.setPen(QColor("#58A6FF"))
-    p.drawText(QRect(0, 60, W, 50), Qt.AlignmentFlag.AlignCenter, "RV Circuit Studio")
+    p.setPen(QColor(CS_TEXT_BRIGHT))
+    left_mid = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+    p.drawText(QRect(left, 158, W - left, 56), left_mid, "RV Circuit Studio")
 
-    sub_font = QFont(MONO_FONT_FAMILY, 11)
-    p.setFont(sub_font)
-    p.setPen(QColor("#3FB950"))
-    p.drawText(QRect(0, 115, W, 25), Qt.AlignmentFlag.AlignCenter, "CircuitPython IDE")
+    small = QFont()
+    small.setPixelSize(15)
+    p.setFont(small)
+    p.setPen(QColor(CS_TEXT))
+    p.drawText(QRect(left, 218, W - left, 24), left_mid, f"Version {__version__}")
 
-    ver_font = QFont(MONO_FONT_FAMILY, 9)
-    p.setFont(ver_font)
-    p.setPen(QColor("#8B949E"))
-    from ._version import __version__
-    p.drawText(QRect(0, 145, W, 20), Qt.AlignmentFlag.AlignCenter, f"v{__version__}")
+    foot = QFont()
+    foot.setPixelSize(12)
+    p.setFont(foot)
+    p.setPen(QColor(CS_TEXT_MUTED))
+    right_mid = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+    p.drawText(QRect(left, H - 58, W - 2 * left, 20), right_mid,
+               "Copyright (c) 2026 Armstrong Subero")
 
-    p.drawText(QRect(0, 240, W, 20), Qt.AlignmentFlag.AlignCenter, "rvembedded.com")
-
-    bar_x, bar_y, bar_w, bar_h = 60, 200, W - 120, 6
+    bar_x, bar_y, bar_w, bar_h = left, H - 26, W - 2 * left, 4
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor("#1C2128"))
-    p.drawRoundedRect(bar_x, bar_y, bar_w, bar_h, 3, 3)
+    p.setBrush(QColor(CS_SURFACE))
+    p.drawRoundedRect(bar_x, bar_y, bar_w, bar_h, 2, 2)
 
     p.end()
     return pix, (bar_x, bar_y, bar_w, bar_h)
 
+
 def _update_splash(splash, pix, bar_rect, progress, message=""):
     from PySide6.QtGui import QPainter, QLinearGradient
+    from PySide6.QtCore import QRect
 
     frame = pix.copy()
     p = QPainter(frame)
@@ -227,21 +300,25 @@ def _update_splash(splash, pix, bar_rect, progress, message=""):
 
     if fill_w > 0:
         grad = QLinearGradient(bx, 0, bx + bw, 0)
-        grad.setColorAt(0.0, QColor("#238636"))
-        grad.setColorAt(1.0, QColor("#58A6FF"))
+        grad.setColorAt(0.0, QColor(CS_PRIMARY))
+        grad.setColorAt(1.0, QColor(CS_ACCENT))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(grad)
-        p.drawRoundedRect(bx, by, fill_w, bh, 3, 3)
+        p.drawRoundedRect(bx, by, fill_w, bh, 2, 2)
 
     if message:
-        p.setFont(QFont(MONO_FONT_FAMILY, 8))
-        p.setPen(QColor("#8B949E"))
-        p.drawText(bx, by + bh + 14, message)
+        foot = QFont()
+        foot.setPixelSize(12)
+        p.setFont(foot)
+        p.setPen(QColor(CS_TEXT))
+        left_mid = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        p.drawText(QRect(bx, by - 32, bw // 2, 20), left_mid, message)
 
     p.end()
     splash.setPixmap(frame)
     splash.repaint()
     QApplication.processEvents()
+
 
 def main():
     _fixSysPath()
@@ -255,13 +332,10 @@ def main():
         font_id = QFontDatabase.addApplicationFont(font_path)
         families = QFontDatabase.applicationFontFamilies(font_id)
         if families:
-            # Use the EXACT registered family name everywhere; the bundled file
-            # registers as "JetBrains Mono NL", and asking for "JetBrains Mono"
-            # triggers Qt's slow missing-family alias lookup + a warning.
+            # Asking for any other name triggers a slow alias lookup.
             global MONO_FONT_FAMILY
             MONO_FONT_FAMILY = families[0]
             app.setProperty("mono_font_family", families[0])
-            print(f"[RV Circuit Studio] Font: {families[0]}")
 
     pix, bar_rect = _create_splash()
     splash = QSplashScreen(pix)
@@ -287,11 +361,13 @@ def main():
     logo_path = os.path.join(IDE_ROOT, "icons", "rovari_logo.png")
     if not os.path.exists(logo_path):
         logo_path = os.path.join(IDE_ROOT, "icons", "rovari_logo.svg")
+
     if os.path.exists(logo_path):
         icon = QIcon(logo_path)
         ico_path = os.path.join(IDE_ROOT, "icons", "rovari_logo.ico")
         if os.path.exists(ico_path):
             icon.addFile(ico_path)
+
         window.setWindowIcon(icon)
         app.setWindowIcon(icon)
 
@@ -305,21 +381,20 @@ def main():
         if not editor.confirm_close():
             event.ignore()
             return
+
         editor.save_editor_state()
-        # Stop the board-detection polling thread so it doesn't fire after
-        # widgets are destroyed.
         try:
             editor.board_watcher.stop()
         except Exception:
             pass
-        # Disconnect the serial REPL so the COM port is released immediately
-        # (on Windows, the port stays locked until the process fully exits).
+
+        # Release the serial port now, Windows holds it until the process exits.
         try:
             if hasattr(editor, 'repl_panel') and editor.repl_panel.is_connected:
                 editor.repl_panel.disconnect()
         except Exception:
             pass
-        # Stop autosave timers on any open tabs.
+
         try:
             for i in range(editor.editor_tab_widget.count()):
                 w = editor.editor_tab_widget.widget(i)
@@ -327,11 +402,13 @@ def main():
                     w.autosave_timer.stop()
         except Exception:
             pass
+
         try:
             if hasattr(editor, "camera_panel"):
                 editor.camera_panel.cleanup()
         except Exception:
             pass
+
         try:
             drive = getattr(editor, '_board_drive', None)
             if drive and os.path.isdir(drive):
@@ -339,12 +416,12 @@ def main():
                 cleanup_debug_files(drive)
         except Exception:
             pass
+
         try:
             editor.terminate_editors()
         except Exception:
             pass
-        # STATE_FILE was read at startup and never written by anything, so
-        # window geometry never survived a restart.
+
         try:
             geo = window.normalGeometry()
             with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -354,21 +431,26 @@ def main():
                            "window_height": geo.height()}, f)
         except Exception:
             pass
+
         config = _load_config()
-        config["last_project_directory"] = editor.current_project_directory or ""
+        current = editor.current_project_directory or ""
+        if not _not_a_project(current):
+            config["last_project_directory"] = current
+
         _save_config(config)
         event.accept()
 
     window.closeEvent = on_close
 
     status = QStatusBar()
-    status.showMessage("RV Circuit Studio - Ready  |  Connect a CircuitPython board to begin")
+    status.showMessage("Ready. Connect a CircuitPython board to begin.")
     window.setStatusBar(status)
 
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 state = json.load(f)
+
             if state.get("window_maximized", True):
                 window.showMaximized()
             else:
@@ -386,6 +468,7 @@ def main():
     QTimer.singleShot(600, splash.close)
 
     return app.exec()
+
 
 if __name__ == "__main__":
     sys.exit(main())

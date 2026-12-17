@@ -15,6 +15,7 @@
 import os
 import sys
 import platform
+import re as _re
 import threading as _threading
 
 from .common import QTimer, Signal, Qt
@@ -26,12 +27,9 @@ try:
 except ImportError:
     HAS_ADAFRUIT_TOOLKIT = False
 
+
 def detect_circuitpy():
-    """
-    Scan mounted volumes for a CIRCUITPY drive.
-    Returns the drive path (str) or None.
-    Works on Windows, macOS, Linux, ChromeOS.
-    """
+    """Path of the mounted CIRCUITPY drive, or None."""
     system = platform.system()
 
     if system == "Windows":
@@ -40,21 +38,19 @@ def detect_circuitpy():
         return _detect_macos()
     elif system == "Linux":
         return _detect_linux()
+
     return None
+
 
 _ERR_MODE_SET = False
 
 
 def _suppress_disk_dialogs(kernel32):
-    """Stop the "There is no disk in the drive" modal that an empty card
-    reader raises on every probe, which is every 2 seconds.
-
-    Set once for the process rather than saved and restored, since we never
-    want that dialog and the polling thread would race the restore.
-    """
+    """Stop Windows showing a no disk dialog for empty card readers."""
     global _ERR_MODE_SET
     if _ERR_MODE_SET:
         return
+
     try:
         SEM_FAILCRITICALERRORS = 0x0001
         SEM_NOOPENFILEERRORBOX = 0x8000
@@ -65,15 +61,11 @@ def _suppress_disk_dialogs(kernel32):
 
 
 def _detect_windows():
-    """Enumerate mounted drive letters and check each volume name via ctypes.
-    Uses the logical-drive bitmask to skip absent letters and guards each probe
-    so one flaky drive can't hang or abort the scan. Drive type is not filtered;
-    boards vary (removable or fixed) and only the volume name is reliable."""
+    """Find CIRCUITPY by its volume label."""
     import ctypes
     from ctypes import wintypes
     kernel32 = ctypes.windll.kernel32
 
-    # Declare signatures so ctypes marshals args/returns correctly.
     try:
         kernel32.GetLogicalDrives.restype = wintypes.DWORD
         kernel32.GetVolumeInformationW.argtypes = [
@@ -89,12 +81,13 @@ def _detect_windows():
         _suppress_disk_dialogs(kernel32)
         drives_mask = kernel32.GetLogicalDrives()
     except Exception:
-        drives_mask = 0  # 0 => probe all letters below
+        drives_mask = 0
 
     buf = ctypes.create_unicode_buffer(1024)
     for i, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
         if drives_mask and not (drives_mask & (1 << i)):
-            continue  # letter not mounted
+            continue
+
         drive = f"{letter}:\\"
         try:
             result = kernel32.GetVolumeInformationW(drive, buf, 1024,
@@ -102,10 +95,8 @@ def _detect_windows():
             if result and buf.value == "CIRCUITPY":
                 return drive
         except Exception:
-            # A single bad drive must never abort the scan.
             continue
 
-    # If the masked scan found nothing, probe every letter unconditionally.
     if drives_mask:
         for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
             drive = f"{letter}:\\"
@@ -116,7 +107,9 @@ def _detect_windows():
                     return drive
             except Exception:
                 continue
+
     return None
+
 
 def _detect_macos():
     """Check /Volumes/ for CIRCUITPY."""
@@ -127,10 +120,41 @@ def _detect_macos():
                 path = os.path.join(volumes_dir, name)
                 if os.path.isdir(path):
                     return path
+
     return None
 
+
+def _unescape_mount(path):
+    return _re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
+
+
+def _detect_linux_mounts():
+    """Find CIRCUITPY in the mount table, wherever it was mounted."""
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+
+        mount_point = _unescape_mount(fields[1])
+        name = os.path.basename(mount_point.rstrip("/"))
+        if name.startswith("CIRCUITPY") or name.startswith("PYBFLASH"):
+            if os.path.isdir(mount_point):
+                return mount_point
+
+    return None
+
+
 def _detect_linux():
-    """Check /media/<user>/, /media/, /mnt/, and ChromeOS paths."""
+    found = _detect_linux_mounts()
+    if found:
+        return found
+
     chromeos_path = "/mnt/chromeos/removable/CIRCUITPY"
     if os.path.isdir(chromeos_path):
         return chromeos_path
@@ -142,12 +166,17 @@ def _detect_linux():
         user_media = f"/media/{user}"
         if os.path.isdir(user_media):
             search_roots.insert(0, user_media)
+
+        run_media = f"/run/media/{user}"
+        if os.path.isdir(run_media):
+            search_roots.insert(0, run_media)
     except Exception:
         pass
 
     for root in search_roots:
         if not os.path.isdir(root):
             continue
+
         try:
             for entry in os.listdir(root):
                 if entry.startswith("CIRCUITPY") or entry.startswith("PYBFLASH"):
@@ -159,12 +188,24 @@ def _detect_linux():
 
     return None
 
+
+# USB IDs of the Baochip CircuitPython port, the pid.codes test pair.
+BAOCHIP_USB_IDS = {(0x1209, 0x0001)}
+
+
+def is_baochip(boot: dict) -> bool:
+    """True when boot_out.txt came from a Baochip board."""
+    if not boot:
+        return False
+
+    if boot.get("board_id", "").lower() == "dabao":
+        return True
+
+    return "baochip" in boot.get("raw", "").lower()
+
+
 def find_repl_port():
-    """
-    Find the CDC serial REPL port for the connected CircuitPython board.
-    Returns a port name string (e.g. 'COM3', '/dev/ttyACM0') or None.
-    Prefers adafruit-board-toolkit; falls back to scanning serial ports.
-    """
+    """Serial port of the connected CircuitPython board, or None."""
     if HAS_ADAFRUIT_TOOLKIT:
         try:
             ports = _cp_serial.repl_comports()
@@ -179,6 +220,10 @@ def find_repl_port():
         for port in serial.tools.list_ports.comports():
             if hasattr(port, 'vid') and port.vid in CP_VIDS:
                 return port.device
+
+            if (getattr(port, 'vid', None), getattr(port, 'pid', None)) in BAOCHIP_USB_IDS:
+                return port.device
+
             desc = (port.description or "").lower()
             if "circuitpython" in desc or "circuit python" in desc:
                 return port.device
@@ -187,77 +232,47 @@ def find_repl_port():
 
     return None
 
+
 def safe_write(path: str, content: str) -> None:
-    """
-    Write content to path safely using fsync + atomic rename.
+    """Write content atomically, keeping line endings, encoding and BOM."""
+    from .textio import write_text
+    write_text(path, content)
 
-    Steps:
-      1. Write to a temp file alongside the target (same directory = same drive)
-      2. flush() - moves data from Python buffer to OS buffer
-      3. fsync() - forces OS buffer to hardware
-      4. rename temp over target - atomic on FAT, never leaves a half-written file
-
-    This prevents CIRCUITPY corruption when the user unplugs or
-    CircuitPython resets before Windows flushes its lazy write buffer.
-    """
-    dir_name  = os.path.dirname(os.path.abspath(path))
-    tmp_path  = os.path.join(dir_name, os.path.basename(path) + ".tmp")
-    try:
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)   # atomic on all platforms
-
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
 
 def save_to_board(code: str, drive_path: str, filename: str = "code.py") -> bool:
-    """
-    Write code to the CIRCUITPY drive.
-    CircuitPython auto-reloads when code.py changes.
-    Returns True on success, False on failure.
-    """
+    """Write code to the board. Returns False on failure."""
     target = os.path.join(drive_path, filename)
     try:
-        safe_write(target, code)
+        from .textio import write_text
+        write_text(target, code, write_through=True)
         return True
     except Exception:
         return False
 
+
 class BoardStatus:
-    DISCONNECTED = "disconnected"   # No drive, no serial
-    PARTIAL      = "partial"        # Drive found, no serial REPL
-    CONNECTED    = "connected"      # Drive + serial REPL both found
+    DISCONNECTED = "disconnected"
+    PARTIAL      = "partial"
+    CONNECTED    = "connected"
+
 
 class BoardWatcher(QObject):
-    """
-    Polls every 2 seconds for CircuitPython board connect/disconnect.
-    Signals:
-        board_connected(drive_path: str, port: str)
-        board_disconnected()
-        board_status_changed(status: str)
-    """
-    board_connected    = Signal(str, str)   # drive_path, port
+    """Polls every 2 seconds for a board connecting or disconnecting."""
+    board_connected    = Signal(str, str)   # drive path, port
     board_disconnected = Signal()
     board_status_changed = Signal(str)      # BoardStatus string
-    _poll_result       = Signal(object, object)  # internal: drive, port from worker
+    _poll_result       = Signal(object, object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._drive_path  = None
         self._repl_port   = None
         self._status      = BoardStatus.DISCONNECTED
-        self._poll_busy   = False   # guard: don't overlap polls
+        self._poll_busy   = False
 
         self._timer = QTimer(self)
         self._timer.setInterval(2000)
         self._timer.timeout.connect(self._poll)
-        # Worker threads emit _poll_result; Qt queues it onto the UI thread.
         self._poll_result.connect(self._apply_poll)
 
     def start(self):
@@ -279,11 +294,10 @@ class BoardWatcher(QObject):
         return self._status
 
     def _poll(self):
-        # Detection (drive + port enumeration) can block for a second or more
-        # when a drive or port is flaky, so run it off the UI thread and return
-        # the result via a queued signal. _poll_busy prevents overlapping scans.
+        # Detection can block on a flaky drive, so run it off the UI thread.
         if self._poll_busy:
             return
+
         self._poll_busy = True
         _threading.Thread(target=self._poll_worker, daemon=True).start()
 
@@ -295,11 +309,16 @@ class BoardWatcher(QObject):
             drive, port = None, None
         finally:
             self._poll_busy = False
-        # Queued signal marshals to the UI thread; a QTimer started from a
-        # worker thread would not fire.
-        self._poll_result.emit(drive, port)
+
+        try:
+            self._poll_result.emit(drive, port)
+        except RuntimeError:
+            pass  # the window closed while polling
 
     def _apply_poll(self, drive, port):
+        if not self._timer.isActive():
+            return
+
         if drive and port:
             new_status = BoardStatus.CONNECTED
         elif drive:
@@ -307,10 +326,7 @@ class BoardWatcher(QObject):
         else:
             new_status = BoardStatus.DISCONNECTED
 
-        # Emit board_connected on the first sighting, and again when a
-        # PARTIAL board finally exposes its serial port. Without the second
-        # case the REPL never auto-connects, which is the normal ordering on
-        # Windows where the drive mounts before the COM port enumerates.
+        # Also emit when a board gains its serial port, so the REPL connects.
         first_sight = (new_status != BoardStatus.DISCONNECTED
                        and self._status == BoardStatus.DISCONNECTED)
         port_appeared = (new_status == BoardStatus.CONNECTED
@@ -331,23 +347,12 @@ class BoardWatcher(QObject):
             self._repl_port  = port or ""
             self.board_status_changed.emit(new_status)
 
+
 import re as _re
 
-def read_boot_out(drive_path: str) -> dict:
-    """
-    Read and parse CIRCUITPY/boot_out.txt.
 
-    Returns a dict:
-        {
-            "raw":         "Adafruit CircuitPython 9.2.1 on ...",
-            "version":     "9.2.1",       # full version string
-            "major":       "9",           # major only, for bundle matching
-            "board":       "Raspberry Pi Pico with RP2040",
-            "board_id":    "raspberry_pi_pico",
-            "outdated":    True/False,    # True if not on latest patch
-        }
-    Returns {} if boot_out.txt is missing or unreadable.
-    """
+def read_boot_out(drive_path: str) -> dict:
+    """Parse boot_out.txt, or return an empty dict."""
     boot_path = os.path.join(drive_path, "boot_out.txt")
     if not os.path.isfile(boot_path):
         return {}
@@ -379,11 +384,13 @@ def read_boot_out(drive_path: str) -> dict:
 
     return result
 
+
 import urllib.request as _urllib_request
 import json as _json
 
 CP_RELEASES_API = "https://api.github.com/repos/adafruit/circuitpython/releases/latest"
 CP_DOWNLOAD_PAGE = "https://circuitpython.org/board/{board_id}"
+
 
 def _fetch_latest_cp_version() -> str:
     try:
@@ -393,35 +400,37 @@ def _fetch_latest_cp_version() -> str:
         )
         with _urllib_request.urlopen(req, timeout=8) as resp:
             data = _json.loads(resp.read().decode())
+
         tag = data.get("tag_name", "").lstrip("v")
         if any(x in tag for x in ("-alpha", "-beta", "-rc")):
             return ""
+
         return tag
     except Exception:
         return ""
 
+
 def _version_tuple(v: str):
     """Convert '9.2.1' to (9, 2, 1) for comparison."""
-    try:
-        return tuple(int(x) for x in v.split(".")[:3])
-    except Exception:
-        return (0, 0, 0)
+    m = _re.match(r"(\d+)\.(\d+)\.(\d+)", v or "")
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
 
 def check_cp_version_async(board_version: str, board_id: str, callback):
-    """
-    In a background thread, fetch the latest CP release and call
-    callback(board_version, latest_version, download_url) on completion.
-    callback is always called on a worker thread - caller must use a Signal
-    to marshal back to the Qt main thread.
-    """
+    """Check for a newer CircuitPython release in the background."""
     def worker():
         latest = _fetch_latest_cp_version()
         if not latest:
-            return  # network unavailable - don't nag
+            return
+
         board_t  = _version_tuple(board_version)
         latest_t = _version_tuple(latest)
         if board_t < latest_t:
-            url = CP_DOWNLOAD_PAGE.format(board_id=board_id) if board_id else "https://circuitpython.org"
+            if board_id:
+                url = CP_DOWNLOAD_PAGE.format(board_id=board_id)
+            else:
+                url = "https://circuitpython.org"
+
             callback(board_version, latest, url)
 
     _threading.Thread(target=worker, daemon=True).start()

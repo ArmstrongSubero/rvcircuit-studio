@@ -14,6 +14,7 @@
 
 from .common import *
 
+
 def _load_config():
     from .app import CONFIG_FILE
     if os.path.exists(CONFIG_FILE):
@@ -22,7 +23,9 @@ def _load_config():
                 return json.load(f)
         except Exception:
             pass
+
     return {}
+
 
 def _save_config(config):
     from .app import CONFIG_FILE, DATA_DIR
@@ -33,6 +36,7 @@ def _save_config(config):
             json.dump(config, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
+
         os.replace(tmp_path, CONFIG_FILE)
     except Exception:
         try:
@@ -40,12 +44,13 @@ def _save_config(config):
         except OSError:
             pass
 
+
 class SettingsDialog(QDialog):
-    """Circuit Studio Settings - Editor, Workspace, Board."""
+    """Editor, workspace and board settings."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Circuit Studio - Settings")
+        self.setWindowTitle("Settings")
         self.setMinimumSize(520, 420)
         self.config = _load_config()
         self._build_ui()
@@ -67,6 +72,7 @@ class SettingsDialog(QDialog):
             btn.setFixedWidth(80)
             btn.clicked.connect(slot)
             btn_row.addWidget(btn)
+
         layout.addLayout(btn_row)
 
     def _build_editor_tab(self):
@@ -104,6 +110,21 @@ class SettingsDialog(QDialog):
         self.line_numbers_check.setChecked(editor.get("line_numbers", True))
         form.addRow("", self.line_numbers_check)
 
+        self.word_wrap_check = QCheckBox("Wrap Long Lines")
+        self.word_wrap_check.setChecked(editor.get("word_wrap", False))
+        form.addRow("", self.word_wrap_check)
+
+        self.whitespace_check = QCheckBox("Show Spaces and Tabs")
+        self.whitespace_check.setChecked(editor.get("show_whitespace", False))
+        form.addRow("", self.whitespace_check)
+
+        self.autosave_spin = QSpinBox()
+        self.autosave_spin.setRange(0, 60)
+        self.autosave_spin.setSuffix(" minutes")
+        self.autosave_spin.setSpecialValueText("Disabled")
+        self.autosave_spin.setValue(editor.get("autosave_minutes", 5))
+        form.addRow("Autosave:", self.autosave_spin)
+
         return w
 
     def _build_workspace_tab(self):
@@ -140,26 +161,27 @@ class SettingsDialog(QDialog):
         self.filename_combo = QComboBox()
         for name in ["code.py", "main.py"]:
             self.filename_combo.addItem(name)
+
         current = board.get("filename", "code.py")
         idx = self.filename_combo.findText(current)
         if idx >= 0:
             self.filename_combo.setCurrentIndex(idx)
+
         form.addRow("Save as:", self.filename_combo)
 
         self.auto_connect_check = QCheckBox("Auto-connect REPL when board detected")
         self.auto_connect_check.setChecked(board.get("auto_connect", True))
         form.addRow("", self.auto_connect_check)
 
-        self.auto_save_check = QCheckBox("Auto-save to board on Ctrl+S")
+        self.auto_save_check = QCheckBox("Also save project files to the board on Ctrl+S")
         self.auto_save_check.setChecked(board.get("auto_save", True))
         form.addRow("", self.auto_save_check)
 
         info = QLabel(
-            "CircuitPython is interpreted - no compiler needed.\n"
-            "Circuit Studio saves your .py file directly to the\n"
-            "CIRCUITPY drive and the board auto-reloads."
+            "CircuitPython needs no compiler. Saving a file to the\n"
+            "CIRCUITPY drive reloads the board."
         )
-        info.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt; font-style: italic;")
+        info.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)}; font-style: italic;")
         form.addRow("", info)
 
         return w
@@ -177,6 +199,9 @@ class SettingsDialog(QDialog):
             "vim_mode":     self.vim_check.isChecked(),
             "autocomplete": self.autocomplete_check.isChecked(),
             "line_numbers": self.line_numbers_check.isChecked(),
+            "word_wrap":    self.word_wrap_check.isChecked(),
+            "show_whitespace": self.whitespace_check.isChecked(),
+            "autosave_minutes": self.autosave_spin.value(),
         })
         self.config["workspace_directory"] = self.workspace_input.text()
         self.config["restore_last"]        = self.restore_check.isChecked()

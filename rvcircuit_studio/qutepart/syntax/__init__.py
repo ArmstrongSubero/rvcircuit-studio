@@ -177,7 +177,12 @@ class SyntaxManager:
                 xmlFilePath = os.path.join(os.path.dirname(__file__), "data", "xml", xmlFileName)
                 syntax = Syntax(self)
                 self._loadedSyntaxes[xmlFileName] = syntax
-                qutepart.syntax.loader.loadSyntax(syntax, xmlFilePath)
+                try:
+                    qutepart.syntax.loader.loadSyntax(syntax, xmlFilePath)
+                except Exception as e:
+                    # Do not leave a half loaded syntax in the cache.
+                    del self._loadedSyntaxes[xmlFileName]
+                    raise KeyError("Cannot load %s: %s" % (xmlFileName, e))
 
             return self._loadedSyntaxes[xmlFileName]
 

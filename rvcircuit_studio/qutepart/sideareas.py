@@ -20,16 +20,17 @@ def extend_instance(obj, cls):
 
 
 
-class LineNumberArea(QWidget):
+# Margins list MarginBase as a base; extend_instance leaked a type per margin
+# and is kept only for outside callers.
+class LineNumberArea(QWidget, MarginBase):
     """Line number area widget
     """
-    _LEFT_MARGIN = 20
-    _RIGHT_MARGIN = 20
+    _LEFT_MARGIN = 8
+    _RIGHT_MARGIN = 6
 
     def __init__(self, parent):
         QWidget.__init__(self, parent)
 
-        extend_instance(self, MarginBase)
         MarginBase.__init__(self, parent, "line_numbers", 0)
 
         self.__width = self.__calculateWidth()
@@ -105,7 +106,7 @@ class LineNumberArea(QWidget):
 
 from PySide6.QtCore import Qt
 
-class MarkArea(QWidget):
+class MarkArea(QWidget, MarginBase):
     @property
     def yPos(self):
         return int(self._yPos)
@@ -114,19 +115,18 @@ class MarkArea(QWidget):
     def xPos(self):
         return int(self._xPos)
 
-    _MARGIN = 1
+    _MARGIN = 3
+    _DOT = 10
 
     def __init__(self, qpart):
         QWidget.__init__(self, qpart)
 
-        extend_instance(self, MarginBase)
         MarginBase.__init__(self, qpart, "mark_area", 1)
 
         qpart.blockCountChanged.connect(self.update)
 
         self.setMouseTracking(True)
 
-        self._bookmarkPixmap = self._loadIcon('bookmark.png')
         self._lintPixmaps = {qpart.LINT_ERROR: self._loadIcon('lint-error.png'),
                              qpart.LINT_WARNING: self._loadIcon('lint-warning.png'),
                              qpart.LINT_NOTE: self._loadIcon('lint-note.png')}
@@ -135,9 +135,7 @@ class MarkArea(QWidget):
 
     def _loadIcon(self, fileName):
         icon = qutepart.getIcon(fileName)
-        size = self._qpart.cursorRect().height() - 1
-        pixmap = icon.pixmap(size, size)  # This also works with Qt.AA_UseHighDpiPixmaps
-        return pixmap
+        return icon.pixmap(self._DOT, self._DOT)
 
     def sizeHint(self):
         """QWidget.sizeHint() implementation
@@ -149,7 +147,10 @@ class MarkArea(QWidget):
         Draw markers with transparent background
         """
         painter = QPainter(self)
-        painter.fillRect(event.rect(), Qt.GlobalColor.transparent)  # Make the background transparent
+        painter.fillRect(event.rect(), Qt.GlobalColor.transparent)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#e05252"))
 
         block = self._qpart.firstVisibleBlock()
         blockBoundingGeometry = self._qpart.blockBoundingGeometry(block).translated(self._qpart.contentOffset())
@@ -158,30 +159,32 @@ class MarkArea(QWidget):
 
         for block in qutepart.iterateBlocksFrom(block):
             height = self._qpart.blockBoundingGeometry(block).height()
-            # A wrapped block is several rows tall. Centre marks in its first
-            # row so they line up with the line number, not the middle of the
-            # wrapped text.
-            rowHeight = min(height, self._qpart.cursorRect().height() or height)
             if top > event.rect().bottom():
                 break
+            # Centre marks on the first row of a wrapped block.
+            rowHeight = min(height, self._qpart.cursorRect().height() or height)
+            yPos = int(top + (rowHeight - self._DOT) / 2)
             if block.isVisible() and \
                bottom >= event.rect().top():
                 if block.blockNumber() in self._qpart.lintMarks:
                     msgType, msgText = self._qpart.lintMarks[block.blockNumber()]
-                    pixMap = self._lintPixmaps[msgType]
-                    yPos = top + ((rowHeight - pixMap.height()) / 2)
-                    painter.drawPixmap(0, int(yPos), pixMap)
-
-                if self.isBlockMarked(block):
-                    yPos = top + ((rowHeight - self._bookmarkPixmap.height()) / 2)
-                    painter.drawPixmap(0, int(yPos), self._bookmarkPixmap)
+                    painter.drawPixmap(self._MARGIN, yPos, self._lintPixmaps[msgType])
+                elif self.isBlockMarked(block):
+                    painter.drawEllipse(self._MARGIN, yPos, self._DOT, self._DOT)
 
             top += height
 
     def width(self):
         """Desired width. Includes text and margins
         """
-        return self._MARGIN + self._bookmarkPixmap.width() + self._MARGIN
+        return self._MARGIN + self._DOT + self._MARGIN
+
+    def setBlockValue(self, block, value):
+        MarginBase.setBlockValue(self, block, value)
+        self.update()
+
+    def refreshVisibility(self):
+        self.update()
 
     def mouseMoveEvent(self, event):
         blockNumber = self._qpart.cursorForPosition(event.pos()).blockNumber()

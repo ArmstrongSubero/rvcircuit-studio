@@ -39,10 +39,27 @@ _Enter = Qt.Key.Key_Enter
 _Return = Qt.Key.Key_Return
 
 
+def _as_int(value):
+    """Key and modifier combinations as plain ints. In PySide6 they are enum
+    and QKeyCombination objects, which int() rejects and which never compare
+    equal to the code() of a key event, so Vim mode raised on the first key."""
+    if isinstance(value, int):
+        return value
+    if hasattr(value, "toCombined"):
+        return value.toCombined()
+    return value.value
+
+
+for _name, _value in list(vars(thismodule).items()):
+    if (_name.startswith('_') and len(_name) > 1 and _name[1] != '_'
+            and (isinstance(_value, Qt.Key) or type(_value).__name__ == 'QKeyCombination')):
+        setattr(thismodule, _name, _as_int(_value))
+
+
 def code(ev):
-    modifiers = ev.modifiers()
-    modifiers &= ~Qt.KeyboardModifier.KeypadModifier  # ignore keypad modifier to handle both main and numpad numbers
-    return int(modifiers) + ev.key()
+    # ignore keypad modifier to handle both main and numpad numbers
+    modifiers = ev.modifiers().value & ~Qt.KeyboardModifier.KeypadModifier.value
+    return modifiers | _as_int(ev.key())
 
 def isChar(ev):
     """ Check if an event may be a typed character
@@ -597,7 +614,7 @@ class BaseVisual(BaseCommandMode):
         self._qpart.setTextCursor(cursor)
 
     def _saveLastEditLinesCmd(self, cmd, lineCount):
-        self._vim.lastEditCmdFunc = lambda: self._SIMPLE_COMMANDS[cmd](self, cmd, lineCount)
+        self._vim.lastEditCmdFunc = lambda count=None: self._SIMPLE_COMMANDS[cmd](self, cmd, count or lineCount)
 
     #
     # Simple commands

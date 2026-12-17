@@ -56,6 +56,15 @@ class ContextStack:
         """
         return self._data[-1]
 
+    # Equal stacks must compare equal or every edit rehighlights the rest of
+    # the document.
+    def __eq__(self, other):
+        return (isinstance(other, ContextStack)
+                and self._contexts == other._contexts
+                and self._data == other._data)
+
+    __hash__ = None
+
 
 class ContextSwitcher:
     """Class parses 'context', 'lineBeginContext', 'lineEndContext', 'fallthroughContext'

@@ -126,8 +126,9 @@ class IndentAlgBase(IndentAlgNone):
             block = block.previous()
 
         for block in cls.iterateBlocksBackFrom(block):
-            for index, char in enumerate(reversed(block.text())):
-                yield block, len(block.text()) - index - 1, char
+            text = block.text()
+            for index, char in enumerate(reversed(text)):
+                yield block, len(text) - index - 1, char
 
     def findBracketBackward(self, block, column, bracket):
         """Search for a needle and return (block, column)
@@ -149,6 +150,8 @@ class IndentAlgBase(IndentAlgNone):
 
         depth = 1
         for foundBlock, foundColumn, char in self.iterateCharsBackwardFrom(block, column):
+            if char != opening and char != closing:
+                continue
             if not self._qpart.isComment(foundBlock.blockNumber(), foundColumn):
                 if char == opening:
                     depth = depth - 1
@@ -172,6 +175,8 @@ class IndentAlgBase(IndentAlgNone):
                 }
 
         for foundBlock, foundColumn, char in self.iterateCharsBackwardFrom(block, column):
+            if char not in '()[]{}':
+                continue
             if self._qpart.isCode(foundBlock.blockNumber(), foundColumn):
                 for brackets in depth.keys():
                     opening, closing = brackets

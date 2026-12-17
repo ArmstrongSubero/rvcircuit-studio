@@ -39,6 +39,7 @@ from qutepart import Qutepart
 from qutepart.sideareas import *
 from qutepart.sideareas import MarkArea
 from qutepart.syntax import SyntaxManager
+from qutepart.margins import MarginBase
 
 logging.basicConfig(level=logging.WARNING)
 _logger = logging.getLogger('qutepart')
@@ -82,11 +83,30 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
 }}
 """
 
+_MAC = sys.platform == "darwin"
+
+
+def ui_pt(points):
+    """Stylesheet font size that looks the same on the Mac as on Windows."""
+    if _MAC:
+        return f"{round(points * 4 / 3)}px"
+
+    return f"{points}pt"
+
+
+def set_ui_points(font, points):
+    """Give a QFont the size Windows shows for this point size."""
+    if _MAC:
+        font.setPixelSize(round(points * 4 / 3))
+    else:
+        font.setPointSize(points)
+
+
 GLOBAL_STYLE = f"""
 QWidget {{
     background-color: {CS_BG_DEEP};
     font-family: 'JetBrains Mono';
-    font-size: 10pt;
+    font-size: {ui_pt(10)};
     color: {CS_TEXT};
 }}
 QLineEdit {{
@@ -189,3 +209,12 @@ QGroupBox::title {{
 }}
 """
 
+
+class MarginMixin(MarginBase):
+    """MarginBase as a plain base class, so no type is made per margin."""
+
+    def __init__(self, parent=None, name=None, bit_count=0):
+        if parent is None:
+            return
+
+        MarginBase.__init__(self, parent, name, bit_count)

@@ -12,12 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Live webcam panel for documenting hardware setups.
-
-Frames are converted to QImage and flip/rotate/zoom applied with QTransform, so
-behaviour is the same on every platform regardless of the capture backend.
-"""
+"""Live webcam panel for documenting hardware setups."""
 
 from .common import *
 
@@ -48,6 +43,7 @@ class _FrameView(QLabel):
     def _rescale(self):
         if self._pixmap is None or self._pixmap.isNull():
             return
+
         scaled = self._pixmap.scaled(
             self.size(),
             Qt.AspectRatioMode.KeepAspectRatio,
@@ -61,11 +57,7 @@ class _FrameView(QLabel):
 
 
 class CameraPanel(QWidget):
-    """
-    Camera panel: device dropdown, start/stop, flip/rotate/zoom, snapshot,
-    pop-out window. All transforms are applied in software so behaviour is
-    identical across Windows, macOS and Linux.
-    """
+    """Webcam panel with device picker, flip, rotate, zoom and snapshot."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -74,18 +66,16 @@ class CameraPanel(QWidget):
         self._sink = None
         self._popout = None
         self._popout_view = None
-        self._last_image = None       # most recent untransformed QImage
+        self._last_image = None       # latest frame before transforms
 
         self._flip_h = False
         self._flip_v = False
-        self._rotation = 0            # 0/90/180/270
-        self._zoom = 1.0              # 1.0 .. 3.0
+        self._rotation = 0            # 0, 90, 180 or 270
+        self._zoom = 1.0              # 1.0 to 3.0
 
         self._build_ui()
         if HAS_MULTIMEDIA:
             self._refresh_devices()
-
-    # ------------------------------------------------------------------ UI
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -98,7 +88,7 @@ class CameraPanel(QWidget):
                 "Qt Multimedia could not be loaded on this system."
             )
             msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            msg.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 10pt;")
+            msg.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(10)};")
             root.addWidget(msg)
             return
 
@@ -148,14 +138,13 @@ class CameraPanel(QWidget):
         root.addWidget(self.view, 1)
 
         self.status = QLabel("Select a camera and press Start.")
-        self.status.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: 9pt;")
+        self.status.setStyleSheet(f"color: {CS_TEXT_MUTED}; font-size: {ui_pt(9)};")
         root.addWidget(self.status)
-
-    # ------------------------------------------------------------- devices
 
     def _refresh_devices(self):
         if not HAS_MULTIMEDIA:
             return
+
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
         self._devices = QMediaDevices.videoInputs()
@@ -169,14 +158,13 @@ class CameraPanel(QWidget):
             self.start_btn.setEnabled(True)
             for d in self._devices:
                 self.device_combo.addItem(d.description())
+
         self.device_combo.blockSignals(False)
 
     def _on_device_changed(self, _idx):
         if self._camera is not None:
             self._stop()
             self._start()
-
-    # ------------------------------------------------------------- control
 
     def _toggle(self):
         if self._camera is None:
@@ -187,9 +175,11 @@ class CameraPanel(QWidget):
     def _start(self):
         if not HAS_MULTIMEDIA or not getattr(self, "_devices", None):
             return
+
         idx = self.device_combo.currentIndex()
         if idx < 0 or idx >= len(self._devices):
             return
+
         try:
             self._camera = QCamera(self._devices[idx])
             self._sink = QVideoSink()
@@ -215,39 +205,41 @@ class CameraPanel(QWidget):
                 self._sink.videoFrameChanged.disconnect(self._on_frame)
         except Exception:
             pass
+
         try:
             if self._camera is not None:
                 self._camera.stop()
         except Exception:
             pass
+
         self._camera = None
         self._session = None
         self._sink = None
 
-    # ------------------------------------------------------------- frames
-
     def _on_frame(self, frame: "QVideoFrame"):
         if not frame.isValid():
             return
+
         image = frame.toImage()
         if image.isNull():
             return
+
         self._last_image = image
         pixmap = QPixmap.fromImage(self._transform_image(image))
-        # Paint into whichever surface is active (pop-out if open, else inline).
         if self._popout_view is not None:
             self._popout_view.set_frame(pixmap)
         else:
             self.view.set_frame(pixmap)
 
     def _transform_image(self, image: "QImage") -> "QImage":
-        """Apply rotation, flips and zoom in software so the result is identical
-        on every OS regardless of the capture backend."""
+        """Rotate, flip and zoom in software so every backend behaves the same."""
         t = QTransform()
         if self._rotation:
             t.rotate(self._rotation)
+
         if self._flip_h or self._flip_v:
             t.scale(-1 if self._flip_h else 1, -1 if self._flip_v else 1)
+
         out = image.transformed(t, Qt.TransformationMode.SmoothTransformation) \
             if (self._rotation or self._flip_h or self._flip_v) else image
 
@@ -256,9 +248,8 @@ class CameraPanel(QWidget):
             cw, ch = int(w / self._zoom), int(h / self._zoom)
             x, y = (w - cw) // 2, (h - ch) // 2
             out = out.copy(x, y, cw, ch)
-        return out
 
-    # ---------------------------------------------------------- transforms
+        return out
 
     def _toggle_flip_h(self):
         self._flip_h = not self._flip_h
@@ -275,12 +266,11 @@ class CameraPanel(QWidget):
     def _zoom_out(self):
         self._zoom = max(self._zoom - 0.25, 1.0)
 
-    # ------------------------------------------------------------- snapshot
-
     def snapshot(self):
         """Return the current frame as a transformed QImage, or None."""
         if self._last_image is None:
             return None
+
         return self._transform_image(self._last_image)
 
     def _save_snapshot(self):
@@ -288,6 +278,7 @@ class CameraPanel(QWidget):
         if img is None:
             self.status.setText("No frame to capture yet.")
             return
+
         from PySide6.QtCore import QStandardPaths
         default_dir = QStandardPaths.writableLocation(
             QStandardPaths.StandardLocation.PicturesLocation
@@ -299,17 +290,17 @@ class CameraPanel(QWidget):
         )
         if not path:
             return
+
         if img.save(path):
             self.status.setText(f"Saved {path}")
         else:
             self.status.setText("Could not save snapshot.")
 
-    # ------------------------------------------------------------- pop-out
-
     def _popout_window(self):
         if not HAS_MULTIMEDIA or self._camera is None:
             self.status.setText("Start the camera before popping out.")
             return
+
         if self._popout is not None:
             self._popout.raise_()
             self._popout.activateWindow()
@@ -323,19 +314,21 @@ class CameraPanel(QWidget):
         self._popout_view = _FrameView()
         lay.addWidget(self._popout_view)
 
-        def _on_close(ev):
+        # finished covers Esc too, which never reaches closeEvent.
+        def _on_finished(*_):
             self._popout_view = None
             self._popout = None
-            ev.accept()
 
-        self._popout.closeEvent = _on_close
+        self._popout.finished.connect(_on_finished)
+        self._popout.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._popout.show()
 
     def cleanup(self):
-        """Stop the camera and close any pop-out (called on app close)."""
+        """Stop the camera and close any pop out window."""
         if self._popout is not None:
             try:
                 self._popout.close()
             except Exception:
                 pass
+
         self._teardown_capture()

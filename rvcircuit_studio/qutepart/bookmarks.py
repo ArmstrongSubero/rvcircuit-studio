@@ -63,6 +63,7 @@ class Bookmarks:
 
     def _toggleBookmark(self, block):
         self._markArea.toggleBlockMark(block)
+        self._markArea.refreshVisibility()
         self._markArea.update()
 
     def _onToggleBookmark(self):

@@ -91,10 +91,12 @@ class Indenter:
     def autoIndentBlock(self, block, char='\n'):
         """Indent block after Enter pressed or trigger character typed
         """
+        indent = self._smartIndenter.computeIndent(block, char)
+        # computeIndent can edit the document, so measure the block
+        # afterwards.
         currentText = block.text()
         spaceAtStartLen = len(currentText) - len(currentText.lstrip())
         currentIndent = currentText[:spaceAtStartLen]
-        indent = self._smartIndenter.computeIndent(block, char)
         if indent is not None and indent != currentIndent:
             self._qpart.replaceText(block.position(), spaceAtStartLen, indent)
 

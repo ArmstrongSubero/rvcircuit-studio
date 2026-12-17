@@ -83,16 +83,12 @@ class Lines:
             """List of indexes is reversed for make sure
             not processed indexes are not shifted during document modification
             """
-            start, stop, step = index.indices(self._doc.blockCount())
-            if step > 0:
-                start, stop, step = stop - 1, start - 1, step * -1
-
-            blockIndexes = list(range(start, stop, step))
+            blockIndexes = list(range(*index.indices(self._doc.blockCount())))
 
             if len(blockIndexes) != len(value):
                 raise ValueError('Attempt to replace %d lines with %d lines' % (len(blockIndexes), len(value)))
 
-            for blockIndex, text in zip(blockIndexes, value[::-1]):
+            for blockIndex, text in sorted(zip(blockIndexes, value), reverse=True):
                 _setBlockText(blockIndex, text)
 
     @_atomicModification
@@ -121,11 +117,7 @@ class Lines:
             """List of indexes is reversed for make sure
             not processed indexes are not shifted during document modification
             """
-            start, stop, step = index.indices(self._doc.blockCount())
-            if step > 0:
-                start, stop, step = stop - 1, start - 1, step * -1
-
-            for blockIndex in range(start, stop, step):
+            for blockIndex in sorted(range(*index.indices(self._doc.blockCount())), reverse=True):
                 _removeBlock(blockIndex)
 
     class _Iterator:

@@ -27,10 +27,11 @@ class IndentAlgRust(IndentAlgBase):
             else:
                 return self._computeSmartIndent(foundBlock, foundColumn)
 
-        # Indentation for block-opening tokens
+        # Indent when a line opens a block with a trailing '{' or a match arm
+        # '=>'.
         if lineStripped.endswith('=>') or \
            lineStripped.endswith('{'):
-            self.logger.debug("Indenting for =>/{ block opener")
+            self.logger.debug("Indenting for match/if/else/loop/for/while/=>/{ statements")
             return self._increaseIndent(self._blockIndent(block))
 
         # Handle multi-line comments
@@ -38,17 +39,15 @@ class IndentAlgRust(IndentAlgBase):
             self.logger.debug("Indenting for multi-line comments (start)")
             return self._increaseIndent(self._blockIndent(block))
         if lineStripped.endswith("*/"):
-            # Find the matching /* opener and align to its indent.
-            # Single-line /* ... */ keeps the current indent.
-            if lineStripped.startswith("/*"):
-                self.logger.debug("Single-line /* */ comment, keeping indent")
-                return self._blockIndent(block)
-            for prev in self.iterateBlocksBackFrom(block.previous()):
-                stripped = prev.text().strip()
-                if stripped.startswith("/*"):
-                    self.logger.debug("Aligning */ with opening /* at line %d" % prev.blockNumber())
-                    return self._blockIndent(prev)
-            self.logger.debug("No opening /* found, keeping indent")
+            # After '*/', return to the indent of the line holding the
+            # matching '/*'.
+            self.logger.debug("Comment end: aligning with the '/*' opener")
+            # If '/*' is on this same line (single-line block comment), keep the
+            # current indent.
+            if "/*" not in block.text():
+                for searchBlock in self.iterateBlocksBackFrom(block.previous()):
+                    if "/*" in searchBlock.text():
+                        return self._blockIndent(searchBlock)
             return self._blockIndent(block)
 
         # Un-indenting after the '}' character

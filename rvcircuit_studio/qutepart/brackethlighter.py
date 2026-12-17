@@ -9,6 +9,22 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QTextEdit
 
 
+def _pyColumn(text, qtColumn):
+    """Index in text of a Qt column. Qt counts a character outside the
+    basic plane, such as an emoji, as two columns."""
+    if text.isascii():
+        return min(qtColumn, len(text))
+    raw = text.encode('utf-16-le', 'surrogatepass')[:2 * max(0, qtColumn)]
+    return len(raw.decode('utf-16-le', 'ignore'))
+
+
+def _qtColumn(text, pyColumn):
+    """Qt column of the character at an index in text."""
+    if text.isascii():
+        return pyColumn
+    return len(text[:pyColumn].encode('utf-16-le', 'surrogatepass')) // 2
+
+
 class _TimeoutException(UserWarning):
     """Operation timeout happened
     """
@@ -36,15 +52,21 @@ class BracketHighlighter:
         """Traverse document forward. Yield (block, columnIndex, char)
         Raise _TimeoutException if time is over
         """
-        # Chars in the start line
+        # Check the time limit inside long lines too.
         endTime = time.time() + self._MAX_SEARCH_TIME_SEC
-        for columnIndex, char in list(enumerate(block.text()))[startColumnIndex:]:
-            yield block, columnIndex, char
+        text = block.text()
+        for columnIndex in range(startColumnIndex, len(text)):
+            if columnIndex % 2048 == 2047 and time.time() > endTime:
+                raise _TimeoutException('Time is over')
+            yield block, columnIndex, text[columnIndex]
         block = block.next()
 
         # Next lines
         while block.isValid():
-            for columnIndex, char in enumerate(block.text()):
+            text = block.text()
+            for columnIndex, char in enumerate(text):
+                if columnIndex % 2048 == 2047 and time.time() > endTime:
+                    raise _TimeoutException('Time is over')
                 yield block, columnIndex, char
 
             if time.time() > endTime:
@@ -56,16 +78,21 @@ class BracketHighlighter:
         """Traverse document forward. Yield (block, columnIndex, char)
         Raise _TimeoutException if time is over
         """
-        # Chars in the start line
         endTime = time.time() + self._MAX_SEARCH_TIME_SEC
-        for columnIndex, char in reversed(list(enumerate(block.text()[:startColumnIndex]))):
-            yield block, columnIndex, char
+        text = block.text()
+        for n, columnIndex in enumerate(range(min(startColumnIndex, len(text)) - 1, -1, -1)):
+            if n % 2048 == 2047 and time.time() > endTime:
+                raise _TimeoutException('Time is over')
+            yield block, columnIndex, text[columnIndex]
         block = block.previous()
 
         # Next lines
         while block.isValid():
-            for columnIndex, char in reversed(list(enumerate(block.text()))):
-                yield block, columnIndex, char
+            text = block.text()
+            for n, columnIndex in enumerate(range(len(text) - 1, -1, -1)):
+                if n % 2048 == 2047 and time.time() > endTime:
+                    raise _TimeoutException('Time is over')
+                yield block, columnIndex, text[columnIndex]
 
             if time.time() > endTime:
                 raise _TimeoutException('Time is over')
@@ -85,6 +112,8 @@ class BracketHighlighter:
         depth = 1
         oposite = self._OPOSITE_BRACKET[bracket]
         for block, columnIndex, char in charsGenerator:
+            if char != oposite and char != bracket:
+                continue
             if qpart.isCode(block, columnIndex):
                 if char == oposite:
                     depth -= 1
@@ -107,7 +136,7 @@ class BracketHighlighter:
 
         selection.format.setBackground(bgColor)
         selection.cursor = QTextCursor(block)
-        selection.cursor.setPosition(block.position() + columnIndex)
+        selection.cursor.setPosition(block.position() + _qtColumn(block.text(), columnIndex))
         selection.cursor.movePosition(QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor)
 
         return selection
@@ -133,6 +162,7 @@ class BracketHighlighter:
         """List of QTextEdit.ExtraSelection's, which highlighte brackets
         """
         blockText = block.text()
+        columnIndex = _pyColumn(blockText, columnIndex)
 
         if columnIndex < len(blockText) and \
              blockText[columnIndex] in self._ALL_BRACKETS and \

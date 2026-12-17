@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import ast
+import contextlib
 import json
 import os
 import re
 import shutil
+import warnings
 
 PREFIX          = "ide_debug_"
 STATE_FILENAME  = "ide_debug_state.py"
@@ -30,29 +32,28 @@ DEBUG_OUT_START = "\x1b[?1049hD"
 DEBUG_OUT_END   = "D\x1b[?1049l"
 
 _TARGET_TYPES = {
-    ast.Expr,               # expression_statement
-    ast.Assign,             # assignment
+    ast.Expr,
+    ast.Assign,
     ast.AugAssign,
     ast.AnnAssign,
-    ast.Return,             # return_statement
-    ast.If,                 # if_statement
-    ast.For,                # for_statement
-    ast.While,              # while_statement
-    ast.Try,                # try_statement
-    ast.With,               # with_statement
-    ast.FunctionDef,        # function_definition
+    ast.Return,
+    ast.If,
+    ast.For,
+    ast.While,
+    ast.Try,
+    ast.With,
+    ast.FunctionDef,
     ast.AsyncFunctionDef,
-    ast.ClassDef,           # class_definition
-    ast.Break,              # break_statement
-    ast.Continue,           # continue_statement
-    ast.Pass,               # pass_statement
-    ast.Match,              # match_statement (Python 3.10+, safe to include)
+    ast.ClassDef,
+    ast.Break,
+    ast.Continue,
+    ast.Pass,
+    ast.Match,
     ast.Import,
     ast.ImportFrom,
     ast.Raise,
     ast.Delete,
-    ast.Global,
-    ast.Nonlocal,
+    # Global and Nonlocal are left out, a watch block there would read too early.
 }
 
 _EXCLUSION_TYPES = {
@@ -67,6 +68,7 @@ _SKIP_SELF = (
     ast.Module, ast.Interactive, ast.Expression,
 )
 
+
 def _is_docstring(node: ast.AST) -> bool:
     """Return True if this Expr node is a bare string literal (docstring)."""
     return (
@@ -75,14 +77,9 @@ def _is_docstring(node: ast.AST) -> bool:
         and isinstance(node.value.value, str)
     )
 
-def _is_elif(node: ast.AST, parent: ast.AST) -> bool:
-    """
-    True when *node* is the `elif` clause of *parent*.
 
-    Python has no Elif node: `elif` is an If sitting alone in the parent If's
-    orelse. The discriminator against a real `else:` containing a nested if is
-    indentation, since an elif shares its parent's column.
-    """
+def _is_elif(node: ast.AST, parent: ast.AST) -> bool:
+    """True when node is the elif of parent."""
     return (
         isinstance(node, ast.If)
         and isinstance(parent, ast.If)
@@ -92,11 +89,30 @@ def _is_elif(node: ast.AST, parent: ast.AST) -> bool:
     )
 
 
-def _walk_steppable(node: ast.AST, rows: set, parent=None):
-    """Recursive DFS collecting steppable line numbers (0-based)."""
+def _first_on_line(node: ast.AST, lines) -> bool:
+    """True when only indentation comes before node on its line."""
+    if lines is None:
+        return True
+
+    try:
+        text = lines[node.lineno - 1]
+    except (IndexError, AttributeError):
+        return True
+
+    # A line that continues the one above takes its indentation from there.
+    if node.lineno >= 2 and lines[node.lineno - 2].rstrip().endswith("\\"):
+        return False
+
+    head = text.encode("utf-8")[:node.col_offset].decode("utf-8", "ignore")
+    return not head.strip()
+
+
+def _walk_steppable(node: ast.AST, rows: set, parent=None, lines=None):
+    """Collect steppable line numbers, zero based."""
     if isinstance(node, _SKIP_SELF):
         for child in ast.iter_child_nodes(node):
-            _walk_steppable(child, rows, node)
+            _walk_steppable(child, rows, node, lines)
+
         return
 
     add_self = False
@@ -105,9 +121,7 @@ def _walk_steppable(node: ast.AST, rows: set, parent=None):
         if _is_docstring(node):
             pass
         elif _is_elif(node, parent):
-            # Instrumenting an elif inserts a statement between the if body and
-            # the elif, which reattaches the elif to the injected block and
-            # changes what the program does. Its body is still walked below.
+            # A block between the if body and its elif would reattach the elif.
             pass
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.decorator_list:
@@ -117,43 +131,54 @@ def _walk_steppable(node: ast.AST, rows: set, parent=None):
         else:
             add_self = True
 
+        if add_self and not _first_on_line(node, lines):
+            add_self = False
+
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         if node.decorator_list:
             first_deco = node.decorator_list[0]
-            rows.add(first_deco.lineno - 1)  # convert to 0-based
+            rows.add(first_deco.lineno - 1)
 
     if add_self and hasattr(node, "lineno"):
-        rows.add(node.lineno - 1)  # convert to 0-based
+        rows.add(node.lineno - 1)
 
     for child in ast.iter_child_nodes(node):
-        _walk_steppable(child, rows, node)
+        _walk_steppable(child, rows, node, lines)
+
+
+@contextlib.contextmanager
+def quiet_warnings():
+    """Keep warnings about user code out of the IDE console."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        yield
+
+
+def _unix_newlines(code: str) -> str:
+    """Turn every line break into a newline before numbering lines."""
+    return code.replace("\r\n", "\n").replace("\r", "\n")
+
 
 def identify_steppable_lines(code: str) -> set:
-    """
-    Return a set of 0-based line numbers that are "steppable" in *code*.
-    Returns an empty set if the code has a syntax error.
-    """
+    """Zero based line numbers that can take a debug block."""
+    code = _unix_newlines(code)
     try:
-        tree = ast.parse(code)
+        with quiet_warnings():
+            tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError):
-        # SyntaxError: incomplete/invalid code. ValueError: source with null
-        # bytes. RecursionError: pathologically nested code. Any of these just
-        # means "can't instrument", not a crash.
         return set()
+
     rows = set()
-    _walk_steppable(tree, rows)
+    _walk_steppable(tree, rows, None, code.split("\n"))
     return rows
 
-def check_parseable(code: str, filename: str = "<code>"):
-    """
-    Return None if *code* compiles, otherwise a short human readable reason.
 
-    Uses compile() rather than ast.parse(): errors like "name used prior to
-    global declaration" are raised by the symbol table pass, not the parser,
-    and ast.parse accepts them silently.
-    """
+def check_parseable(code: str, filename: str = "<code>"):
+    """None if the code compiles, otherwise a short reason."""
     try:
-        compile(code, filename, "exec")
+        with quiet_warnings():
+            compile(code, filename, "exec")
+
         return None
     except SyntaxError as exc:
         where = f"line {exc.lineno}" if exc.lineno else "unknown line"
@@ -166,44 +191,47 @@ def _get_indent(line: str) -> str:
     """Return the leading whitespace of a line."""
     return re.match(r"^(\s*)", line).group(1)
 
+
 def _is_breakpoint_line(line: str) -> bool:
     """Return True if the line contains a breakpoint comment # ●."""
     parts = line.split("#")
     if len(parts) > 1:
         comment = parts[-1].strip().lower()
         return comment == "●"
+
     return False
+
 
 def _generate_debug_block(
     indent: str,
     is_breakpoint: bool,
     filename: str,
-    line_num: int,           # 1-based display number
-    watch_exprs: dict,       # {scope: [expr, ...]}; scope "" = global
-    cond_breakpoints: dict,  # {scope: [expr, ...]}
+    line_num: int,
+    watch_exprs: dict,
+    cond_breakpoints: dict,
 ) -> str:
-    """Generate the debug instrumentation block to insert before a steppable line."""
+    """Debug block to insert before a steppable line."""
     global_watches = watch_exprs.get("", [])
     local_watches  = watch_exprs.get(filename, [])
-    all_watches    = list(dict.fromkeys(global_watches + local_watches))  # unique, ordered
+    all_watches    = list(dict.fromkeys(global_watches + local_watches))
 
     global_cbp = cond_breakpoints.get("", [])
     local_cbp  = cond_breakpoints.get(filename, [])
     all_cbp    = list(dict.fromkeys(global_cbp + local_cbp))
 
     block = ""
-    inner = indent  # indent for the body
+    inner = indent
 
     if not is_breakpoint:
         for expr in all_cbp:
-            # Same raw-injection concern as watches: only allow clean
-            # single-line expressions into the generated board code.
             if not expr or "\n" in expr or "\r" in expr:
                 continue
+
             block += f"{indent}try:\n"
             block += f"{indent}    _ds.us({expr})\n"
             block += f"{indent}except:\n"
             block += f"{indent}    pass\n"
+
         block += f"{indent}if _ds.e():\n"
         inner = indent + "    "
     else:
@@ -212,11 +240,10 @@ def _generate_debug_block(
     block += f'{inner}_ds.sh("{filename}", {line_num})\n'
 
     for expr in all_watches:
-        # A watch expression is injected raw into generated source. A newline
-        # or stray backslash would corrupt the file that runs on the board, so
-        # skip anything that isn't a clean single-line expression.
+        # Expressions are pasted raw, so only accept single lines.
         if not expr or "\n" in expr or "\r" in expr:
             continue
+
         safe_key = expr.replace("\\", "\\\\").replace('"', '\\"')
         block += f"{inner}try:\n"
         block += f"{inner}    _ds.d[\"w\"][\"{safe_key}\"] = str({expr})\n"
@@ -227,6 +254,7 @@ def _generate_debug_block(
 
     return block
 
+
 _IMP_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _IMP_ONE  = re.compile(
     rf"^({_IMP_NAME}(?:\.{_IMP_NAME})*)(?:\s+as\s+({_IMP_NAME}))?$"
@@ -235,26 +263,17 @@ _TRIPLE = re.compile(r'"""|\'\'\'')
 
 
 def _rewrite_imports(lines: list, all_python_files: list) -> list:
-    """
-    Rewrite cross-file imports so they reference the ide_debug_ prefixed copies.
-
-    Handles 'from foo import ...', 'import foo', 'import foo as f' and
-    'import foo, bar'. Dotted forms such as 'import foo.util' are left alone:
-    the debug copies are flat files on the drive root, so there is no package
-    for a dotted name to resolve against.
-
-    Lines inside triple quoted strings are skipped, since this is a line based
-    rewrite and a bare import line inside a docstring is data, not code.
-    """
+    """Point imports of project modules at their debug copies."""
     file_stems = {os.path.splitext(f)[0] for f in all_python_files}
     result = []
     in_triple = False
 
     for line in lines:
         was_in_triple = in_triple
-        # Toggle once per delimiter on the line; odd count flips the state.
+        # An odd number of delimiters on a line flips the state.
         if len(_TRIPLE.findall(line)) % 2:
             in_triple = not in_triple
+
         if was_in_triple:
             result.append(line)
             continue
@@ -268,16 +287,17 @@ def _rewrite_imports(lines: list, all_python_files: list) -> list:
         m = re.match(r"^(\s*)import\s+(.+?)\s*$", line)
         if m:
             indent, body = m.group(1), m.group(2)
-            # An import statement cannot contain a string, so a '#' is always
-            # the start of a comment. Split it off and put it back afterwards.
+            # An import cannot contain a string, so # always starts a comment.
             comment = ""
             if "#" in body:
                 body, _, tail = body.partition("#")
                 comment = "  #" + tail
                 body = body.strip()
+
             if body.endswith("\\") or not body:
                 result.append(line)
                 continue
+
             parts = [p.strip() for p in body.split(",")]
             matches = [_IMP_ONE.match(p) for p in parts]
             if all(matches) and any(
@@ -290,11 +310,14 @@ def _rewrite_imports(lines: list, all_python_files: list) -> list:
                         out.append(f"{PREFIX}{dotted} as {alias or dotted}")
                     else:
                         out.append(mm.group(0))
+
                 result.append(f"{indent}import " + ", ".join(out) + comment)
                 continue
 
         result.append(line)
+
     return result
+
 
 def instrument_file(
     code: str,
@@ -305,27 +328,14 @@ def instrument_file(
     is_entry_point: bool = False,
     breakpoint_lines=None,
 ) -> str:
-    """
-    Return the fully instrumented source for *filename*.
-
-    Parameters
-    ----------
-    code              : original source text
-    filename          : e.g. "code.py"
-    watch_exprs       : {scope: [expr, ...]}  scope="" means global
-    cond_breakpoints  : {scope: [expr, ...]}
-    all_python_files  : list of all .py file names in the project (for import rewriting)
-    is_entry_point    : True for code.py (or main.py when code.py absent) --
-                        adds the DEBUG_START / DEBUG_END print wrappers
-    breakpoint_lines  : iterable of 1-based line numbers marked as breakpoints
-                        in the editor gutter. This is the primary source of
-                        breakpoints; the legacy "# BULLET" comment is still
-                        honoured so files written by older versions keep
-                        working, but new breakpoints never touch user source.
-    """
+    """Instrumented source for filename."""
     bp_lines = set(breakpoint_lines or ())
+    code = _unix_newlines(code)
 
-    lines = code.splitlines()
+    # Split on newlines only, to match ast line numbers.
+    lines = code.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
 
     lines = _rewrite_imports(lines, all_python_files)
 
@@ -336,8 +346,9 @@ def instrument_file(
     for row in sorted_rows:
         if row >= len(lines):
             continue
+
         line_content = lines[row]
-        display_line = row + 1  # 1-based
+        display_line = row + 1
         is_bp = (display_line in bp_lines) or _is_breakpoint_line(line_content)
         indent = _get_indent(line_content)
         block = _generate_debug_block(
@@ -356,6 +367,7 @@ def instrument_file(
     for i, line in enumerate(lines):
         if i in insertions:
             out.append(insertions[i])
+
         out.append(line + "\n")
 
     if is_entry_point:
@@ -363,13 +375,14 @@ def instrument_file(
 
     return "".join(out)
 
+
 def generate_debug_state_module() -> str:
     """Return the content of ide_debug_state.py to be written to CIRCUITPY."""
     S, CO, CW = DEBUG_SIGNAL_S, DEBUG_SIGNAL_CO, DEBUG_SIGNAL_CW
     OS, OE    = DEBUG_OUT_START, DEBUG_OUT_END
     parts = []
     a = parts.append
-    a('""" Util lib for debugging """'  )
+    a('""" Util lib for debugging """')
     a("try:")
     a("    from time import monotonic as _time_now")
     a("    time_unit = 1000")
@@ -417,6 +430,7 @@ def generate_debug_state_module() -> str:
     a("        self.t=_time()")
     return "\n".join(parts) + "\n"
 
+
 def cleanup_debug_files(drive_root: str):
     """Remove all ide_debug_* files and dirs from the root of drive_root."""
     try:
@@ -433,6 +447,7 @@ def cleanup_debug_files(drive_root: str):
     except OSError:
         pass
 
+
 def write_debug_files(
     drive_root: str,
     all_python_files: list,
@@ -440,35 +455,21 @@ def write_debug_files(
     watch_exprs: dict,
     cond_breakpoints: dict,
     breakpoints: dict = None,
+    source_root: str = None,
 ):
-    """
-    Instrument *debug_files* (subset of *all_python_files*) and write:
-      - ide_debug_state.py
-      - ide_debug_<name>.py for every file in all_python_files (with import
-        rewriting even for non-debug files so cross-imports resolve correctly)
-
-    Parameters
-    ----------
-    drive_root        : path to the CIRCUITPY drive root
-    all_python_files  : list of .py filenames present on the drive (root level)
-    debug_files       : subset of all_python_files to actually instrument
-    watch_exprs       : {scope: [expr, ...]}
-    cond_breakpoints  : {scope: [expr, ...]}
-    breakpoints       : {filename: set(1-based line numbers)} from the gutter
-
-    Returns a report dict:
-        {"steppable":   {filename: count},
-         "unparseable":  {filename: reason},   # the user's own source
-         "broken":       {filename: reason},   # the generated debug copy
-         "breakpoints":  total_breakpoints_placed}
-    """
+    """Write the debug state file and a debug copy of every file."""
     breakpoints = breakpoints or {}
     report = {"steppable": {}, "unparseable": {}, "broken": {}, "breakpoints": 0}
 
     cleanup_debug_files(drive_root)
 
     has_code_py = "code.py" in all_python_files
-    entry_point = "code.py" if has_code_py else ("main.py" if "main.py" in all_python_files else None)
+    if has_code_py:
+        entry_point = "code.py"
+    elif "main.py" in all_python_files:
+        entry_point = "main.py"
+    else:
+        entry_point = None
 
     state_path = os.path.join(drive_root, STATE_FILENAME)
     _safe_write(state_path, generate_debug_state_module())
@@ -476,7 +477,7 @@ def write_debug_files(
     filtered_watches = {k: [e for e in v if e.strip()] for k, v in watch_exprs.items()}
 
     for filename in all_python_files:
-        src_path = os.path.join(drive_root, filename)
+        src_path = os.path.join(source_root or drive_root, filename)
         try:
             with open(src_path, "r", encoding="utf-8", errors="replace") as fh:
                 code = fh.read()
@@ -493,8 +494,6 @@ def write_debug_files(
 
             file_bps = set(breakpoints.get(filename, ()))
             steppable = identify_steppable_lines(code)
-            # Only count breakpoints that actually land on a steppable line;
-            # anything else would never fire and the user should be told.
             effective = {b for b in file_bps if (b - 1) in steppable}
             report["steppable"][filename] = len(steppable)
             report["breakpoints"] += len(effective)
@@ -505,17 +504,11 @@ def write_debug_files(
                 breakpoint_lines=effective,
             )
         else:
-            # Not instrumented, so nothing in this file references _ds. Do not
-            # emit the header: constructing DebugStates here only creates a
-            # chance to disturb the live session state.
-            lines = _rewrite_imports(code.splitlines(), all_python_files)
+            # Not instrumented, so leave out the DebugStates header.
+            lines = _rewrite_imports(code.split("\n"), all_python_files)
             instrumented = "\n".join(lines) + "\n"
 
-        # The instrumentation itself can produce code that does not compile,
-        # from a malformed watch expression, a breakpoint on a line that will
-        # not accept a statement before it, or a watch on a name that a
-        # function later declares global. Checking the source only catches
-        # errors the user could already see.
+        # The copy can fail to compile even when the source does.
         broke = check_parseable(instrumented, PREFIX + filename)
         if broke:
             report["broken"][filename] = broke
@@ -526,51 +519,48 @@ def write_debug_files(
 
     return report
 
+
 def _safe_write(path: str, content: str):
     """Write text to path, creating directories as needed."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(content)
 
+
 def get_all_python_files(drive_root: str) -> list:
-    """
-    Return a sorted list of .py filenames at the root of drive_root, excluding:
-    - hidden files (leading dot)
-    - boot.py
-    - ide_debug_* files
-    """
+    """Sorted .py files at the drive root, without boot.py or debug copies."""
     result = []
     try:
         for name in os.listdir(drive_root):
             if name.startswith("."):
                 continue
+
             if name.startswith(PREFIX):
                 continue
+
             if name == "boot.py":
                 continue
+
             if not name.endswith(".py"):
                 continue
+
             full = os.path.join(drive_root, name)
             if os.path.isfile(full):
                 result.append(name)
     except OSError:
         pass
+
     return sorted(result)
+
 
 _DEBUG_BLOCK_RE = re.compile(
     re.escape(DEBUG_OUT_START) + r"(.*?)" + re.escape(DEBUG_OUT_END),
     re.DOTALL,
 )
 
+
 def parse_debug_output(serial_text: str) -> list:
-    """
-    Extract all debug state JSON objects from serial_text.
-
-    The board emits each state wrapped in:
-        \\x1b[?1049hD <json> D\\x1b[?1049l
-
-    Returns a list of dicts.  Malformed JSON blocks are silently skipped.
-    """
+    """JSON states found between the debug markers."""
     states = []
     for match in _DEBUG_BLOCK_RE.finditer(serial_text):
         raw = match.group(1)
@@ -579,4 +569,5 @@ def parse_debug_output(serial_text: str) -> list:
             states.append(obj)
         except (json.JSONDecodeError, ValueError):
             pass
+
     return states

@@ -391,6 +391,7 @@ class IndentAlgCStyle(IndentAlgBase):
             # search for opening ", ' or (
             if match.group(2) == '"' or (alignOnSingleQuote and match.group(2) == "'"):
                 startIndex = len(match.group(1))
+                i = startIndex
                 while True:
                     # start from matched closing ' or "
                     # find string opener

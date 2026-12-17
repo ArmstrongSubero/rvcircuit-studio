@@ -17,6 +17,15 @@ _wordAtEndRegExp = re.compile(_wordPattern + '$')
 _wordAtStartRegExp = re.compile('^' + _wordPattern)
 
 
+_digitsRegExp = re.compile(r"(\d+)")
+
+
+def _naturalKey(word):
+    """Sort key that puts GP2 before GP10."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in _digitsRegExp.split(word)], word
+
+
 # Maximum count of words, for which completion will be shown. Ignored, if completion invoked manually.
 MAX_VISIBLE_WORD_COUNT = 256
 
@@ -37,7 +46,11 @@ class _GlobalUpdateWordSetTimer:
     def schedule(self, method):
         if not method in self._scheduledMethods:
             self._scheduledMethods.append(method)
-        self._timer.start(self._IDLE_TIMEOUT_MS)
+        # Shared and created at import, so it can be gone at teardown.
+        try:
+            self._timer.start(self._IDLE_TIMEOUT_MS)
+        except RuntimeError:
+            pass
 
     def cancel(self, method):
         """Cancel scheduled method
@@ -46,17 +59,20 @@ class _GlobalUpdateWordSetTimer:
             self._scheduledMethods.remove(method)
 
         if not self._scheduledMethods:
-            self._timer.stop()
+            try:
+                self._timer.stop()
+            except RuntimeError:
+                pass
 
     def _onTimer(self):
+        # Shared by every editor; a closed editor's callback must not break
+        # the others.
         if not self._scheduledMethods:
             return
         method = self._scheduledMethods.pop()
         try:
             method()
         except Exception:
-            # A method bound to a destroyed editor must not break
-            # completion for all other editors.
             pass
         if self._scheduledMethods:
             self._timer.start(self._IDLE_TIMEOUT_MS)
@@ -68,8 +84,12 @@ class _CompletionModel(QAbstractItemModel):
     words attribute contains all words
     canCompleteText attribute contains text, which may be inserted with tab
     """
-    def __init__(self, wordSet):
+    def __init__(self, wordSet, foregroundColor=None):
         QAbstractItemModel.__init__(self)
+
+        # Colour every part explicitly or unselected rows are unreadable on a
+        # dark theme.
+        self._foregroundColor = foregroundColor
 
         self._wordSet = wordSet
 
@@ -98,15 +118,22 @@ class _CompletionModel(QAbstractItemModel):
             typed = text[:len(self._typedText)]
             canComplete = text[len(self._typedText):len(self._typedText) + len(self.canCompleteText)]
             rest = text[len(self._typedText) + len(self.canCompleteText):]
+            fg = self._foregroundColor
             if canComplete:
-                # NOTE foreground colors are hardcoded, but I can't set background color of selected item (Qt bug?)
-                # might look bad on some color themes
+                if fg:
+                    return ('<html>'
+                            '<font color="%s">%s</font>'
+                            '<font color="#e80000">%s</font>'
+                            '<font color="%s">%s</font>'
+                            '</html>') % (fg, typed, canComplete, fg, rest)
                 return '<html>' \
                             '%s' \
                             '<font color="#e80000">%s</font>' \
                             '%s' \
                         '</html>' % (typed, canComplete, rest)
             else:
+                if fg:
+                    return '<html><font color="%s">%s</font></html>' % (fg, typed + rest)
                 return typed + rest
         else:
             return None
@@ -145,7 +172,7 @@ class _CompletionModel(QAbstractItemModel):
                                 if word.startswith(wordBeforeCursor) and \
                                    word != wholeWord]
 
-        return sorted(onlySuitable)
+        return sorted(onlySuitable, key=_naturalKey)
 
     """Trivial QAbstractItemModel methods implementation
     """
@@ -171,7 +198,15 @@ class _CompletionList(QListView):
         # ensure good selected item background on Windows
         palette = self.palette()
         palette.setColor(QPalette.ColorGroup.Inactive, QPalette.ColorRole.Highlight, palette.color(QPalette.ColorGroup.Active, QPalette.ColorRole.Highlight))
+        # Opaque background so the code behind does not show through.
+        editorBase = qpart.palette().color(QPalette.ColorRole.Base)
+        editorText = qpart.palette().color(QPalette.ColorRole.Text)
+        palette.setColor(QPalette.ColorRole.Base, editorBase)
+        palette.setColor(QPalette.ColorRole.Window, editorBase)
+        palette.setColor(QPalette.ColorRole.Text, editorText)
         self.setPalette(palette)
+        self.setAutoFillBackground(True)
+        self.viewport().setAutoFillBackground(True)
 
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
 
@@ -218,11 +253,20 @@ class _CompletionList(QListView):
         """Explicitly called destructor.
         Removes widget from the qpart
         """
-        self._closeIfNotUpdatedTimer.stop()
-        self._qpart.removeEventFilter(self)
-        self._qpart.cursorPositionChanged.disconnect(self._onCursorPositionChanged)
-
-        QListView.close(self)
+        # The editor may already be deleted.
+        try:
+            self._closeIfNotUpdatedTimer.stop()
+        except RuntimeError:
+            pass
+        try:
+            self._qpart.removeEventFilter(self)
+            self._qpart.cursorPositionChanged.disconnect(self._onCursorPositionChanged)
+        except (RuntimeError, TypeError):
+            pass
+        try:
+            QListView.close(self)
+        except RuntimeError:
+            pass
 
     def sizeHint(self):
         """QWidget.sizeHint implementation
@@ -334,7 +378,13 @@ class _CompletionList(QListView):
         """Select item in the list
         """
         self._selectedIndex = index
-        self.setCurrentIndex(self.model().createIndex(index, 0))
+        modelIndex = self.model().createIndex(index, 0)
+        self.setCurrentIndex(modelIndex)
+        # Select the row as well, or the delegate never sees State_Selected.
+        sm = self.selectionModel()
+        if sm is not None:
+            from PySide6.QtCore import QItemSelectionModel
+            sm.select(modelIndex, QItemSelectionModel.SelectionFlag.ClearAndSelect)
 
 
 class Completer(QObject):
@@ -354,6 +404,7 @@ class Completer(QObject):
         self._keywords = set()
         self._customCompletions = set()
         self._wordSet = None
+        self._contextProvider = None
 
         qpart.textChanged.connect(self._onTextChanged)
         qpart.document().modificationChanged.connect(self._onModificationChanged)
@@ -362,6 +413,7 @@ class Completer(QObject):
         """Object deleted. Cancel timer
         """
         self._globalUpdateWordSetTimer.cancel(self._updateWordSet)
+        self._closeCompletion()
 
     def setKeywords(self, keywords):
         self._keywords = keywords
@@ -369,6 +421,19 @@ class Completer(QObject):
 
     def setCustomCompletions(self, wordSet):
         self._customCompletions = wordSet
+
+    def setContextProvider(self, provider):
+        """provider() returns the names that fit at the cursor, such as the
+        members of the object before a dot, or None for the words of the file."""
+        self._contextProvider = provider
+
+    def _contextWords(self):
+        if self._contextProvider is None:
+            return None
+        try:
+            return self._contextProvider()
+        except Exception:
+            return None
 
     def isVisible(self):
         return self._widget is not None
@@ -394,6 +459,21 @@ class Completer(QObject):
             if time.time() - start > self._WORD_SET_UPDATE_MAX_TIME_SEC:
                 """It is better to have incomplete word set, than to freeze the GUI"""
                 break
+
+    def _editorForegroundColor(self):
+        """Hex colour string for completion item text, taken from the editor.
+
+        Returns the qpart's palette Text colour as '#rrggbb'. This is injected
+        directly into the item HTML so rows are readable on any theme (the
+        un-highlighted parts were previously left at QTextDocument's dark
+        default and vanished on dark themes).
+        """
+        try:
+            from PySide6.QtGui import QPalette
+            color = self._qpart.palette().color(QPalette.ColorRole.Text)
+            return color.name()
+        except Exception:
+            return None
 
     def invokeCompletion(self):
         """Invoke completion manually"""
@@ -423,16 +503,30 @@ class Completer(QObject):
             wholeWord = wordBeforeCursor + self._wordAfterCursor()
 
             forceShow = requestedByUser or self._completionOpenedManually
-            if wordBeforeCursor:
+            words = self._contextWords()
+            if words is None:
+                words = self._wordSet
+            else:
+                forceShow = True
+            if wordBeforeCursor or forceShow:
                 if len(wordBeforeCursor) >= self._qpart.completionThreshold or forceShow:
                     if self._widget is None:
-                        model = _CompletionModel(self._wordSet)
+                        model = _CompletionModel(words,
+                                                 self._editorForegroundColor())
                         model.setData(wordBeforeCursor, wholeWord)
                         if self._shouldShowModel(model, forceShow):
                             self._createWidget(model)
                             return True
                     else:
+                        self._widget.model()._wordSet = words
                         self._widget.model().setData(wordBeforeCursor, wholeWord)
+                        # The list may have shrunk under the old selection.
+                        rows = self._widget.model().rowCount()
+                        if self._widget._selectedIndex >= rows:
+                            if rows > 0:
+                                self._widget._selectItem(rows - 1)
+                            else:
+                                self._widget._selectedIndex = -1
                         if self._shouldShowModel(self._widget.model(), forceShow):
                             self._widget.updateGeometry()
 
@@ -446,15 +540,17 @@ class Completer(QObject):
         Delete widget
         """
         if self._widget is not None:
-            self._widget.close()
-            self._widget = None
+            widget, self._widget = self._widget, None
             self._completionOpenedManually = False
+            widget.close()
 
     def _wordBeforeCursor(self):
         """Get word, which is located before cursor
         """
         cursor = self._qpart.textCursor()
-        textBeforeCursor = cursor.block().text()[:cursor.positionInBlock()]
+        # Only the end of the line is searched; a very long word made every
+        # key press slow.
+        textBeforeCursor = cursor.block().text()[:cursor.positionInBlock()][-512:]
         match = _wordAtEndRegExp.search(textBeforeCursor)
         if match:
             return match.group(0)
@@ -476,6 +572,9 @@ class Completer(QObject):
         """Item selected. Insert completion to editor
         """
         model = self._widget.model()
+        if not 0 <= index < len(model.words):
+            self._closeCompletion()
+            return
         selectedWord = model.words[index]
         textToInsert = selectedWord[len(model.typedText()):]
         self._qpart.textCursor().insertText(textToInsert)
